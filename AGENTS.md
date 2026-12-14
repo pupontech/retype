@@ -25,6 +25,13 @@ When the user says they captured/added retype reports (triggered via double-tap 
      ```
    - Commit and push changes to `origin/main` when appropriate.
 
+## Typo Rule & Detector Principles
+
+- **Trace the real blocker before adding a rule:** Before writing any new gate, trace the missed word through the existing pipeline (`suggest_minor_typo`, `NoisyChannelTypoEngine`, `ContextTypoResolver.resolve_oov`, and caller-side pre-filters in `retype/detector.py`) with exact scores (`prob`, `split_z`, `char_lm`, `ctx_lp`, `margin`). Prefer fixing an overly blunt caller pre-filter over stacking a parallel rule.
+- **Match the mechanism to the signal:** Don't force an orthographic/standalone miss through a context rule when `ContextGRULM` prefers a rival, and don't loosen broad standalone thresholds when the disambiguating signal is contextual.
+- **No per-report bespoke gates:** `retype/detector.py` is already very large. Every new branch must express a clean, general error class rather than a narrow patch tuned to one or two reported words. Leaving a rare or borderline typo untouched is strictly better than adding a fragile special case or risking a false positive.
+- **Quantitative 0-FP verification:** Sweep any gate or threshold change against English OOV dictionaries (`/usr/share/dict/*`), low-Zipf English words, code/CSV/numeric identifiers, and real words in Latin-script languages (ES, FR, DE, IT, PT) before proposing or shipping.
+
 ## CI & Deployment
 
 - **Landing page auto-deploy:** Pushing changes to `site/**`, `worker.js`, or `wrangler.jsonc` on `main` automatically deploys `retype.uriv.me` (with 301 redirect from `autoswitch.uriv.me`) via `.github/workflows/deploy.yml` (`Deploy Site`). Do not run `wrangler deploy` manually or ask the user whether to deploy.
