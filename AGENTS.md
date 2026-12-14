@@ -29,3 +29,15 @@ When the user says they captured/added retype reports (triggered via double-tap 
 
 - **Landing page auto-deploy:** Pushing changes to `site/**`, `worker.js`, or `wrangler.jsonc` on `main` automatically deploys `retype.uriv.me` (with 301 redirect from `autoswitch.uriv.me`) via `.github/workflows/deploy.yml` (`Deploy Site`). Do not run `wrangler deploy` manually or ask the user whether to deploy.
 - **Cross-platform CI:** `.github/workflows/ci.yml` runs unit tests on **Linux, macOS, and Windows** on every push to `main` and PR. After pushing, check `gh run list` / `gh run watch` to verify CI is green across all platforms (watch out for OS-specific test assumptions like `/usr/bin/*` paths or `shutil.which` + `sys.platform` mocking on Windows).
+
+## Continuous Simplification
+
+- **Actively simplify as you go:** Every time you touch a file or fix a bug,
+  look for opportunities to delete dead code, collapse duplicated logic into
+  shared helpers, flatten nesting, and shrink local complexity rather than
+  stacking new layers on top of old ones.
+- **Fix the root mechanism, not symptoms:** Prefer removing an unnecessary
+  abstraction, branch, or special case over adding another defensive patch or
+  flag.
+- **Net-simpler diffs:** Leave every module you touch cleaner, smaller, and
+  easier to read than you found it, without changing unrelated behavior.
