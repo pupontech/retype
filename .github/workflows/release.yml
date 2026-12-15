@@ -26,7 +26,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: ver
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -63,8 +63,8 @@ jobs:
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies and PyInstaller
@@ -94,7 +94,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "retype-build" "$KEYCHAIN_PATH"
       - name: Build macOS DMG (${{ matrix.arch }})
         run: bash packaging/build_macos_dmg.sh "${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: retype-macos-${{ matrix.arch }}
           path: dist/Retype-*-macos-${{ matrix.arch }}.dmg
@@ -107,8 +107,8 @@ jobs:
     env:
       RETYPE_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies and PyInstaller
@@ -162,7 +162,7 @@ jobs:
           if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
           & $iscc "/DMyAppVersion=$env:RETYPE_VERSION" packaging\windows.iss
           Get-ChildItem dist\Retype-Setup-*.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: retype-windows-x64
           path: dist/Retype-Setup-*-windows-x64.exe
@@ -175,7 +175,7 @@ jobs:
     env:
       RETYPE_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system packages for GNOME/IBus bindings and deb build
         run: |
           sudo apt-get update
@@ -198,7 +198,7 @@ jobs:
         run: |
           dpkg-deb --info dist/retype_*_amd64.deb
           dpkg-deb --contents dist/retype_*_amd64.deb | head -n 40
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: retype-linux-x64
           path: |
@@ -215,7 +215,7 @@ jobs:
       TAG: ${{ needs.resolve-version.outputs.tag }}
       VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
