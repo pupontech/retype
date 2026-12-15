@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  defaultGeminiDecisionModel,
   injectDecisionModel,
   injectDecisionProvider,
   injectGeminiDecisionToken,
@@ -556,7 +557,7 @@ test("real @uriv/chaff Gemini Decisions wire protocol works end-to-end against l
     assert.equal(result.category, "missed_typo");
     assert.equal(captured.length, 1);
     assert.equal(captured[0]?.apiKey, "fake-gemini-key-wire-test");
-    assert.equal(captured[0]?.body.model, "gemini-decision-1");
+    assert.equal(captured[0]?.body.model, defaultGeminiDecisionModel);
     const wireQuestions = captured[0]?.body.questions as Record<string, { type: string }>;
     assert.equal(wireQuestions.prompt_injection?.type, "noul");
     assert.equal(wireQuestions.contains_pii_or_secrets?.type, "noul");

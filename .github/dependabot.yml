@@ -8,3 +8,28 @@ updates:
       github-actions:
         patterns:
           - "*"
+  - package-ecosystem: "npm"
+    directory: "/report-worker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 3
+    groups:
+      internal-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    allow:
+      - dependency-name: "@uri/*"
+      - dependency-name: "@uriv/*"
+      - dependency-name: "@alice-and-bot/*"
+      - dependency-name: "@prompt2bot/*"
+      - dependency-name: "@supergreen/*"
+      - dependency-name: "gamla"
+      - dependency-name: "rmmbr"
+      - dependency-name: "safescript"
+      - dependency-name: "silly-nlp"
