@@ -118,6 +118,8 @@ _HEBREW_PROCLITIC_CHARS = frozenset("משהוכלב")
 _TYPO_UNDO_WINDOW_S = 15.0
 _TYPO_RECENT_WINDOW_S = 120.0
 _TYPO_EDIT_RETYPE_WINDOW_S = 20.0
+_TYPO_SUPPRESS_TTL_S = 1800.0
+_TYPO_EDIT_RETYPE_SUPPRESS_TTL_S = 120.0
 _MAX_SUPPRESSED_TYPOS = 500
 _CURSOR_EDIT_KEYS = frozenset({KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_DELETE})
 
@@ -456,17 +458,36 @@ class RetypeDaemon:
             self._post_punct_at = 0.0
             self._extra_space_at = 0.0
 
-    def _suppress_typo(self, layout: str, norm_from: str, reason: str) -> None:
+    def _suppress_typo(
+        self,
+        layout: str,
+        norm_from: str,
+        reason: str,
+        now: Optional[float] = None,
+    ) -> None:
         key = (layout, norm_from)
-        if key not in self._suppressed_typos:
-            if len(self._suppressed_typos) >= _MAX_SUPPRESSED_TYPOS:
+        base_now = time.monotonic() if now is None else now
+        ttl = (
+            _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S
+            if reason == "edited-retyped"
+            else _TYPO_SUPPRESS_TTL_S
+        )
+        exp = base_now + ttl
+        prev_exp = self._suppressed_typos.get(key)
+        if prev_exp is None or base_now > prev_exp:
+            if (
+                key not in self._suppressed_typos
+                and len(self._suppressed_typos) >= _MAX_SUPPRESSED_TYPOS
+            ):
                 oldest = next(iter(self._suppressed_typos))
                 self._suppressed_typos.pop(oldest, None)
-            self._suppressed_typos[key] = time.monotonic()
+            self._suppressed_typos[key] = exp
             log.info("Suppressing minor typo fix [%s] for %r (%s)", layout, norm_from, reason)
             self._flight_recorder.record_decision(
                 "typo_suppressed", layout, layout, norm_from, norm_from, reason
             )
+        else:
+            self._suppressed_typos[key] = max(prev_exp, exp)
         self._pending_typo_undo = None
 
     def _mark_cursor_edit(self, ts: Optional[float] = None) -> None:
@@ -475,23 +496,28 @@ class RetypeDaemon:
 
     def _is_typo_blocked_by_user(self, layout: str, from_text: str, now: float) -> bool:
         key = _typo_suppression_key(layout, from_text)
-        if key in self._suppressed_typos:
-            return True
+        exp = self._suppressed_typos.get(key)
+        if exp is not None:
+            if now <= exp:
+                return True
+            self._suppressed_typos.pop(key, None)
         if self._pending_typo_undo is not None:
             t_lay, t_norm, t_ts, _, _ = self._pending_typo_undo
             if (now - t_ts) <= _TYPO_UNDO_WINDOW_S and key == (t_lay, t_norm):
-                self._suppress_typo(t_lay, t_norm, "retyped")
+                self._suppress_typo(t_lay, t_norm, "retyped", now=now)
                 return True
         if (
             self._cursor_edited_at > 0.0
-            and self._words_since_cursor_edit <= 1
             and (now - self._cursor_edited_at) <= _TYPO_EDIT_RETYPE_WINDOW_S
         ):
             for r_lay, r_norm, r_ts in reversed(self._recent_typo_fixes):
                 if (now - r_ts) > _TYPO_RECENT_WINDOW_S:
                     break
-                if key == (r_lay, r_norm):
-                    self._suppress_typo(r_lay, r_norm, "edited-retyped")
+                if (
+                    key == (r_lay, r_norm)
+                    and self._words_since_cursor_edit <= max(1, len(r_norm.split()) - 1)
+                ):
+                    self._suppress_typo(r_lay, r_norm, "edited-retyped", now=now)
                     return True
         return False
 
@@ -3619,7 +3645,8 @@ class RetypeDaemon:
                 elif t_bs_active:
                     t_bs += 2 if val == 2 else 1
                     if t_bs >= 2:
-                        self._suppress_typo(t_lay, t_norm, "backspace")
+                        self._mark_cursor_edit()
+                        self._pending_typo_undo = (t_lay, t_norm, t_ts, t_bs, False)
                     else:
                         self._pending_typo_undo = (t_lay, t_norm, t_ts, t_bs, True)
             if val == 1 and self._extra_space_at > 0.0:

@@ -25,6 +25,7 @@ MODERN_EN_SUPPLEMENT: Dict[str, float] = {
     "chromadb": 3.8,
     "clickhouse": 3.8,
     "deepseek": 3.8,
+    "dependabot": 3.8,
     "elevenlabs": 3.8,
     "excalidraw": 3.8,
     "fastapi": 3.8,

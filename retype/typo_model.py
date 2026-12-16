@@ -77,23 +77,34 @@ def _single_zipf(word: str, lang: str) -> float:
     return z
 
 
-def best_missing_space_split_zipf(word: str, lang: str, word_to_zipf: Dict[str, float]) -> float:
-    """Return max over all 2-word splits (a, b) of min(zipf(a), zipf(b)), or 0.0."""
+def best_missing_space_split(
+    word: str, lang: str, word_to_zipf: Dict[str, float]
+) -> Tuple[float, str, str]:
+    """Return (max min(zipf(a), zipf(b)), a, b) over all 2-word splits (a, b), or (0.0, '', '')."""
     n = len(word)
     if n < 4:
-        return 0.0
-    best = 0.0
+        return (0.0, "", "")
+    best_z = 0.0
+    best_a = ""
+    best_b = ""
     for k in range(2, n - 1):
         za = word_to_zipf.get(word[:k], 0.0)
-        if za <= best or (k == 2 and za < 4.6):
+        if za <= best_z or (k == 2 and za < 4.6):
             continue
         zb = word_to_zipf.get(word[k:], 0.0)
         if (n - k) == 2 and zb < 4.6:
             continue
         m = za if za < zb else zb
-        if m > best:
-            best = m
-    return best
+        if m > best_z:
+            best_z = m
+            best_a = word[:k]
+            best_b = word[k:]
+    return (best_z, best_a, best_b)
+
+
+def best_missing_space_split_zipf(word: str, lang: str, word_to_zipf: Dict[str, float]) -> float:
+    """Return max over all 2-word splits (a, b) of min(zipf(a), zipf(b)), or 0.0."""
+    return best_missing_space_split(word, lang, word_to_zipf)[0]
 
 
 def is_valid_morph_form(

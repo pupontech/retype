@@ -910,6 +910,98 @@ class TestMLModels(unittest.TestCase):
                 daemon.process_events(_tap_keystrokes(desktop, string_to_keystrokes(w, "us"), trailing_space=True))
             self.assertEqual(desktop.text, expected, f"Replay mismatch for {typed_phrase!r}")
 
+    def test_ml_and_context_report_triage_fixes_and_zero_fp_safety(self) -> None:
+        """Unit checks for dependabot TypoMLP safety, ContextGRU-LM OOV numeric/doubled/7-char
+        gates ('6 digigt', 'what weent', 'ones you finshed'), Hebrew 2-char swap trigram
+        ('איך אתה עושה את הז היום'), and ContextTypoResolver.resolve_split_1x1_trigram."""
+        us_eng = self.det._typo_engines["us"]
+        self.assertIsNone(us_eng.suggest("dependabot"))
+        self.assertIsNone(us_eng.suggest("dependebot"))
+
+        for prev_words, w1, w2, expected in [
+            (("produce", "the"), "6", "digigt", "digit"),
+            ((), "what", "weent", "went"),
+            (("the", "ones"), "you", "finshed", "finished"),
+        ]:
+            with self.subTest(mode_a=(prev_words, w1, w2)):
+                res = self.det.suggest_context_typo(
+                    string_to_keystrokes(w1, "us"),
+                    string_to_keystrokes(w2, "us"),
+                    "us",
+                    prev_context_words=prev_words,
+                )
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res[0].to_text, expected)
+                self.assertFalse(res[1])
+
+        for prev_words, w1, w2 in [
+            (("port",), "8080", "fstat"),
+            (("1",), "2", "digigt"),
+            ((), "we,", "thiguoght"),
+        ]:
+            with self.subTest(neg_mode_a=(prev_words, w1, w2)):
+                self.assertIsNone(
+                    self.det.suggest_context_typo(
+                        string_to_keystrokes(w1, "us"),
+                        string_to_keystrokes(w2, "us"),
+                        "us",
+                        prev_context_words=prev_words,
+                    ),
+                    f"False positive Mode A fix on {prev_words} + {w1!r} {w2!r}",
+                )
+
+        # Hebrew 2-char swap trigram ('איך אתה עושה את הז היום' -> 'זה היום') + protections
+        res_he2 = self.det.suggest_trigram_context_typo(
+            string_to_keystrokes("את", "il"),
+            string_to_keystrokes("הז", "il"),
+            string_to_keystrokes("היום", "il"),
+            "il",
+            prev_context_words=("איך", "אתה", "עושה"),
+        )
+        self.assertIsNotNone(res_he2)
+        assert res_he2 is not None
+        self.assertEqual(res_he2[0].to_text, "זה היום")
+        self.assertEqual(res_he2[1], 1)
+
+        for p0, p1, p2 in [
+            ("לסיעה", "לש", "הוא"),
+            ("לסיעה", "לש", "יש"),
+            ("הוא", "לש", "בצק"),
+            ("בתוך", "תא", "הכלא"),
+            ("פנתה", "אל", "הבית"),
+        ]:
+            with self.subTest(neg_he2=(p0, p1, p2)):
+                self.assertIsNone(
+                    self.det.suggest_trigram_context_typo(
+                        string_to_keystrokes(p0, "il"),
+                        string_to_keystrokes(p1, "il"),
+                        string_to_keystrokes(p2, "il"),
+                        "il",
+                    ),
+                    f"False positive HE 2-char swap trigram on '{p0} {p1} {p2}'",
+                )
+
+        # ContextTypoResolver.resolve_split_1x1_trigram directly
+        us_ctx = self.det._ctx_resolvers["us"]
+        r1x1 = us_ctx.resolve_split_1x1_trigram(
+            ("take", "from", "single", "source"), "o", "f", "truth"
+        )
+        self.assertIsNotNone(r1x1)
+        assert r1x1 is not None
+        self.assertEqual(r1x1.target, "of")
+
+        for prev_words, c1, c2, nxt in [
+            (("option",), "o", "f", "is"),
+            (("plan",), "b", "e", "ready"),
+            (("values",), "x", "y", "are"),
+            (("for",), "i", "n", "range"),
+            (("letter",), "o", "f", "the"),
+            (("flag",), "o", "n", "is"),
+        ]:
+            with self.subTest(neg_1x1=(prev_words, c1, c2, nxt)):
+                self.assertIsNone(us_ctx.resolve_split_1x1_trigram(prev_words, c1, c2, nxt))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

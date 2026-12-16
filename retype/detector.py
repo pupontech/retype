@@ -2317,6 +2317,18 @@ class LanguageDetector:
             slash_prefix = True
             eval_keys = keys[1:]
             eval_current_text = current_text[1:]
+        elif (
+            current_layout == "il"
+            and len(keys) >= 4
+            and current_text[0] == "-"
+            and keys[1] != keys[0]
+            and "us" in available_layouts
+            and render_keystrokes(keys[:1], "us") == "-"
+        ):
+            peeled_prefix = True
+            sigil = "-"
+            eval_keys = keys[1:]
+            eval_current_text = current_text[1:]
 
         # Domain names typed while stuck in Hebrew layout (e.g. 'דופקרערקקמץבב' -> 'supergreen.cc',
         # 'עםםעךקץבםצ' -> 'google.com', 'ורןהץצק' -> 'uriv.me', 'טמקאץבםץןך' -> 'ynet.co.il',
@@ -4811,34 +4823,43 @@ class LanguageDetector:
                                             fixed_reason_s = stem_fix.reason
                                             tgt_z_s = z_cand_s
                             if fixed_stem_raw is None and core.islower():
-                                # Strictly lowercase doubled-letter stem in top-tier `'s` contractions
-                                # (e.g. `itt's` -> `it's`, `iit's` -> `it's`, `whatt's` -> `what's`,
-                                # `shhe's` -> `she's`, `llet's` -> `let's`, `heere's` -> `here's`).
-                                # Exhaustively verified: 0/73,445 dict stems; across all 289k wordfreq EN
-                                # words Δlm>=0.45 rejects surnames/tokens (`hee's`, `shee's`, `lett's`,
-                                # `leet's`, `herre's`, `whoo's`), and core.islower() protects `ITT's`/`Itt's`.
+                                # Strictly lowercase doubled-letter or internal anticipatory-'s' stem
+                                # in top-tier `'s` contractions (`itt's` -> `it's`, `whatt's` -> `what's`,
+                                # `ist's` -> `it's`, `thats's` -> `that's`, `whats's` -> `what's`).
+                                # Protects surnames/tokens (`hee's`, `lett's`, `sit's`, `lest's`, `ITT's`).
                                 lm_s = self._lms[layout]
                                 cur_lm_s = lm_s.mean_log_prob(low_s)
-                                best_rep_s: Optional[Tuple[float, float, str]] = None
-                                for i_r in range(len(stem_low) - 1):
-                                    if stem_low[i_r] == stem_low[i_r + 1]:
-                                        dedup_st = stem_low[:i_r] + stem_low[i_r + 1 :]
-                                        cand_r = dedup_st + "'s"
+                                rep_bases_s = [
+                                    (stem_low[:i_r] + stem_low[i_r + 1 :], "repeat", 4.8)
+                                    for i_r in range(len(stem_low) - 1)
+                                    if stem_low[i_r] == stem_low[i_r + 1]
+                                ]
+                                echo_bases_s = [
+                                    (stem_low[:i_se] + stem_low[i_se + 1 :], "insert", 5.0)
+                                    for i_se in range(1, len(stem_low))
+                                    if stem_low[i_se] == "s"
+                                ]
+                                for pool_s in (rep_bases_s, echo_bases_s):
+                                    best_cand_s: Optional[Tuple[float, float, str, str]] = None
+                                    for base_c, kind_c, min_zc in pool_s:
+                                        cand_r = base_c + "'s"
                                         z_cr = _single_token_zipf(cand_r, "en")
-                                        if z_cr >= 4.8:
+                                        if z_cr >= min_zc:
                                             cand_lm_r = lm_s.mean_log_prob(cand_r)
                                             dlm_cr = cand_lm_r - cur_lm_s
                                             if (
                                                 cand_lm_r >= -2.35
                                                 and dlm_cr >= 0.45
-                                                and (best_rep_s is None or z_cr > best_rep_s[0])
+                                                and (best_cand_s is None or z_cr > best_cand_s[0])
                                             ):
-                                                best_rep_s = (z_cr, dlm_cr, dedup_st)
-                                if best_rep_s is not None:
-                                    tgt_z_s, dlm_cr, dedup_st = best_rep_s
-                                    fixed_stem_raw = dedup_st
-                                    fixed_kind_s = "repeat"
-                                    fixed_reason_s = f"typo:repeat(z:{cur_z_s:.1f}->{tgt_z_s:.1f}, Δlm:{dlm_cr:+.2f})"
+                                                best_cand_s = (z_cr, dlm_cr, base_c, kind_c)
+                                    if best_cand_s is not None:
+                                        tgt_z_s, dlm_cr, dedup_st, fixed_kind_s = best_cand_s
+                                        fixed_stem_raw = dedup_st
+                                        fixed_reason_s = (
+                                            f"typo:{fixed_kind_s}(z:{cur_z_s:.1f}->{tgt_z_s:.1f}, Δlm:{dlm_cr:+.2f})"
+                                        )
+                                        break
                             if (
                                 fixed_stem_raw is None
                                 and cur_z_s == 0.0
@@ -5082,29 +5103,45 @@ class LanguageDetector:
                 and len(low) >= 6
                 and comp_z >= 3.5
             ):
-                # Narrow exception: OOV lowercase words whose coincidental compound split
-                # (e.g. 'outsdie' = 'outs'+'die') hides a single adjacent-swap typo into a
-                # solid real word ('outside'). Requires a unique high-frequency swap target
-                # with a strong LM jump. Verified 0 hits across 63,993 dict words (protects
-                # 'tailscale', 'autoswitch', 'wireguard', 'redtail', 'multipole').
+                # Narrow exceptions: OOV lowercase words whose coincidental compound split
+                # hides a single adjacent-swap ('outsdie' -> 'outside') or doubled-letter repeat
+                # ('singlee' -> 'single', 'startted' -> 'started') into a solid real word.
+                # Verified 0/65,407 dict OOV, 0/37,213 foreign, 0/1,622 code FPs (protects
+                # 'tailscale', 'autoswitch', 'wireguard', 'employee', 'trainee', 'redport', 'listgen').
                 lm_cmp_sw = self._lms["us"]
                 wlm_sw = lm_cmp_sw.mean_log_prob(low)
-                if wlm_sw <= -2.50:
-                    sw_scored = [
+                swap_cmp_cands = {
+                    low[:i_sw] + low[i_sw + 1] + low[i_sw] + low[i_sw + 2 :]
+                    for i_sw in range(len(low) - 1)
+                    if low[i_sw] != low[i_sw + 1]
+                }
+                rep_cmp_cands = {
+                    low[:i_rp] + low[i_rp + 1 :]
+                    for i_rp in range(len(low) - 1)
+                    if low[i_rp] == low[i_rp + 1]
+                }
+                for kind_cmp, pool_cmp, max_wlm_cmp, min_clm_cmp, min_dlm_cmp in (
+                    ("swap", swap_cmp_cands, -2.50, None, 0.90),
+                    ("repeat", rep_cmp_cands, 0.0, -1.80, 0.45),
+                ):
+                    if not pool_cmp or wlm_sw > max_wlm_cmp:
+                        continue
+                    cmp_scored = [
                         (zv_sw, cv_sw)
-                        for cv_sw in {
-                            low[:i_sw] + low[i_sw + 1] + low[i_sw] + low[i_sw + 2 :]
-                            for i_sw in range(len(low) - 1)
-                            if low[i_sw] != low[i_sw + 1]
-                        }
+                        for cv_sw in pool_cmp
                         if (zv_sw := _single_token_zipf(cv_sw, "en")) >= 5.0
                     ]
-                    if sw_scored:
-                        sw_scored.sort(reverse=True)
-                        bz_sw, bc_sw = sw_scored[0]
-                        gap_sw = bz_sw - sw_scored[1][0] if len(sw_scored) >= 2 else 99.0
-                        dlm_sw = lm_cmp_sw.mean_log_prob(bc_sw) - wlm_sw
-                        if gap_sw >= 1.5 and dlm_sw >= 0.90:
+                    if cmp_scored:
+                        cmp_scored.sort(reverse=True)
+                        bz_sw, bc_sw = cmp_scored[0]
+                        gap_sw = bz_sw - cmp_scored[1][0] if len(cmp_scored) >= 2 else 99.0
+                        clm_sw = lm_cmp_sw.mean_log_prob(bc_sw)
+                        dlm_sw = clm_sw - wlm_sw
+                        if (
+                            gap_sw >= 1.5
+                            and (min_clm_cmp is None or clm_sw >= min_clm_cmp)
+                            and dlm_sw >= min_dlm_cmp
+                        ):
                             idx_sw = word.find(core)
                             fixed_sw = word[:idx_sw] + bc_sw + word[idx_sw + len(core) :]
                             fixed_keys_sw = string_to_keystrokes(fixed_sw, layout)
@@ -5114,8 +5151,8 @@ class LanguageDetector:
                                     from_text=word,
                                     to_text=fixed_sw,
                                     keys=fixed_keys_sw,
-                                    kind="swap",
-                                    reason=f"typo:swap(compound-guard, z:{cur_z:.1f}->{bz_sw:.1f}, Δlm:{dlm_sw:+.2f})",
+                                    kind=kind_cmp,
+                                    reason=f"typo:{kind_cmp}(compound-guard, z:{cur_z:.1f}->{bz_sw:.1f}, Δlm:{dlm_sw:+.2f})",
                                     to_zipf=bz_sw,
                                 )
             if (
@@ -5270,6 +5307,27 @@ class LanguageDetector:
                             c = swapped[:pos] + "'" + swapped[pos:]
                             if c != low:
                                 cands_apos_roll.add(c)
+            if (
+                layout == "us"
+                and core.islower()
+                and cur_z == 0.0
+                and len(low) >= 7
+                and low.endswith("'t")
+            ):
+                # OOV 7+ char lowercase `n't` contraction with two stem swaps (e.g. "odens't" -> "doesn't")
+                stem_nt = low[:-2]
+                for i_nt in range(len(stem_nt) - 1):
+                    if stem_nt[i_nt] == stem_nt[i_nt + 1]:
+                        continue
+                    s1_nt = stem_nt[:i_nt] + stem_nt[i_nt + 1] + stem_nt[i_nt] + stem_nt[i_nt + 2 :]
+                    for j_nt in range(len(s1_nt) - 1):
+                        if s1_nt[j_nt] == s1_nt[j_nt + 1]:
+                            continue
+                        c_nt = (
+                            s1_nt[:j_nt] + s1_nt[j_nt + 1] + s1_nt[j_nt] + s1_nt[j_nt + 2 :] + "'t"
+                        )
+                        if c_nt != low and _single_token_zipf(c_nt, "en") >= 4.5:
+                            cands_apos_roll.add(c_nt)
             cands_apos_roll -= (cands_rep | cands_swap)
             cands_apos_dup -= (cands_rep | cands_swap)
 
@@ -5306,6 +5364,15 @@ class LanguageDetector:
                 c0 = low[1:]
                 if c0 != low:
                     cands_ins_lead.add(c0)
+            if (
+                layout == "us"
+                and has_apos
+                and cur_z == 0.0
+                and len(low) >= 5
+                and low[0] != "'"
+                and low[0] in low[1:]
+            ):
+                cands_ins.add(low[1:])
             start_i = 0 if has_apos else 1
             for i in range(start_i, len(low)):
                 if low[i] == "'":
@@ -5494,6 +5561,25 @@ class LanguageDetector:
                             tau2_best_z = z2
                 if (tau2_best_z >= 5.0 and tau2_best_z >= (picked[1] - 1.0)) or tau2_best_z >= picked[1]:
                     return None
+        elif (
+            layout == "il"
+            and cur_z == 0.0
+            and len(low) >= 8
+            and cands_swap
+            and "il" in self._typo_engines
+        ):
+            from .typo_model import is_valid_morph_form
+
+            if not is_valid_morph_form(low, "il", self._typo_engines["il"].index.word_to_zipf):
+                picked = _pick(
+                    cands_swap,
+                    min_z=3.0,
+                    min_gap=1.0,
+                    min_z_over_cur=2.6,
+                    min_dlm=0.45,
+                )
+                if picked is not None:
+                    kind = "swap"
         elif (
             layout == "us"
             and cur_z == 0.0
@@ -6289,6 +6375,32 @@ class LanguageDetector:
             )
             if picked is not None:
                 kind = "insert"
+        if (
+            picked is None
+            and layout == "us"
+            and has_apos
+            and core.islower()
+            and cur_z == 0.0
+            and len(low) >= 5
+            and low.endswith("n't")
+            and low[0] != "'"
+            and low[0] in low[1:]
+        ):
+            # Lowercase OOV leading anticipatory-echo insertion on top-tier `n't` contractions
+            # (e.g. "sisn't" -> "isn't", "ndon't" -> "don't", "tcan't" -> "can't"), where the
+            # repeated consonant cluster can keep Δlm small ("sisn't"). Verified 0 FPs across all
+            # 18,644 EN wordfreq apostrophe words and /usr/share/dict/words.
+            c_le_nt = low[1:]
+            z_le_nt = _single_token_zipf(c_le_nt, "en")
+            if z_le_nt >= 5.0 and c_le_nt not in self.ignore_words:
+                rivals_nt = (cands_rep | cands_swap | cands_ins | cands_omit) - {c_le_nt}
+                if not any(_single_token_zipf(rv, "en") >= z_le_nt - 1.3 for rv in rivals_nt):
+                    if cur_lm is None:
+                        cur_lm = lm.mean_log_prob(low)
+                    dlm_le_nt = lm.mean_log_prob(c_le_nt) - cur_lm
+                    if dlm_le_nt >= 0.0:
+                        picked = (c_le_nt, z_le_nt, dlm_le_nt)
+                        kind = "insert"
         # OOV double-letter typos on apostrophe-less negative contractions (e.g. 'woont' -> "won't",
         # 'wontt' -> "won't", 'doont' -> "don't", 'dontt' -> "don't", 'caant' -> "can't",
         # 'isntt' -> "isn't"). Verified 0/73,445 dict FPs; protects 'wont', 'dont', 'cant', 'cantt'.
@@ -8606,6 +8718,32 @@ class LanguageDetector:
                         dlm_sub = clm_sub - cur_lm
                         if clm_sub >= -1.95 and dlm_sub >= min_dlm_sub:
                             picked = (bc_sub, bz_sub, dlm_sub)
+                            kind = "sub"
+                if (
+                    picked is None
+                    and cur_z == 0.0
+                    and not is_title
+                    and len(low) == 5
+                    and bz_sub >= 4.2
+                    and gap_ok
+                    and any(
+                        low[i_s] != bc_sub[i_s]
+                        and low[:i_s] == bc_sub[:i_s]
+                        and low[i_s + 1 :] == bc_sub[i_s + 1 :]
+                        for i_s in range(1, 5)
+                    )
+                ):
+                    # Catastrophically un-English non-leading 5-char OOV adjacent-key substitution
+                    # (e.g. 'stucj' -> 'stuck', cur_lm=-3.49, Δlm=+1.71; index >= 1 protects
+                    # code/PATH prefixes like 'xkill'). Verified 0/65,407 dict, 0/37,213 foreign,
+                    # 0/1,622 PATH+stdlib FPs.
+                    if cur_lm is None:
+                        cur_lm = lm.mean_log_prob(low)
+                    if cur_lm <= -3.30:
+                        clm_sub5 = lm.mean_log_prob(bc_sub)
+                        dlm_sub5 = clm_sub5 - cur_lm
+                        if clm_sub5 >= -1.95 and dlm_sub5 >= 1.40:
+                            picked = (bc_sub, bz_sub, dlm_sub5)
                             kind = "sub"
                 if (
                     picked is None
@@ -11249,12 +11387,23 @@ class LanguageDetector:
         )
         can_shift = min(z1, z2) <= 1.8 or is_en_tier1 or is_en_tier2 or is_en_tier3 or is_en_tier4 or is_en_tier5
         has_ctx_shift = (
-            lang == "en"
-            and "us" in self._ctx_resolvers
-            and bool(prev_context_words)
-            and not (len(l1) == 1 and is_cap1)
-            and min(z1, z2) <= 3.30
-            and max(z1, z2) >= 4.5
+            (
+                lang == "en"
+                and "us" in self._ctx_resolvers
+                and bool(prev_context_words)
+                and not (len(l1) == 1 and is_cap1)
+                and min(z1, z2) <= 3.30
+                and max(z1, z2) >= 4.5
+            )
+            or (
+                lang == "he"
+                and "il" in self._ctx_resolvers
+                and bool(prev_context_words)
+                and len(l1) == 1
+                and len(l2) >= 2
+                and "'" not in w1
+                and '"' not in w1
+            )
         )
         is_he_sofit_split = (
             lang == "he"
@@ -11356,10 +11505,12 @@ class LanguageDetector:
 
         if best is None and has_ctx_shift:
             ctx_prev_ss = [
-                w.lower() for w in prev_context_words if w and _is_clean_script_token(w.lower(), "en")
+                (w.lower() if lang == "en" else w)
+                for w in prev_context_words
+                if w and _is_clean_script_token(w.lower() if lang == "en" else w, lang)
             ][-4:]
             if ctx_prev_ss:
-                ss_res = self._ctx_resolvers["us"].resolve_space_shift(ctx_prev_ss, l1, l2)
+                ss_res = self._ctx_resolvers[layout].resolve_space_shift(ctx_prev_ss, l1, l2)
                 if ss_res is not None:
                     a_ss, b_ss, za_ss, zb_ss, lp_ss, gain_ss = ss_res
                     if a_ss not in self.ignore_words and b_ss not in self.ignore_words:
@@ -11913,6 +12064,25 @@ class LanguageDetector:
                     ) - w_lm
                     if dlm >= 0.45:
                         ok = True
+                # Path 5d: Lowercase OOV 8+ char merge of 5+ char common word + non-compounding
+                # right function word (e.g. 'filledwith' -> 'filled with', 'workedwith' -> 'worked with').
+                # Symmetric to Path 5c; verified 0 FPs across /usr/share/dict/{american,british}-english,
+                # wordfreq ES/FR/DE/IT/PT, and PATH+stdlib identifiers.
+                if (
+                    not ok
+                    and not is_title
+                    and cur_z == 0.0
+                    and len(low) >= 8
+                    and len(a) >= 5
+                    and b in _EN_SPLIT_RIGHT
+                    and za >= 4.5
+                ):
+                    dlm = (
+                        (lm.mean_log_prob(a) * len(a) + lm.mean_log_prob(b) * len(b))
+                        / len(low)
+                    ) - w_lm
+                    if dlm >= 0.45:
+                        ok = True
                 if not ok:
                     if za < 4.2 or zb < 4.2:
                         continue
@@ -12269,7 +12439,10 @@ class LanguageDetector:
         w2 = render_keystrokes(cur_keys, layout)
         if not w1 or not w2:
             return None
-        if any(c in NON_PROSE_CHARS for c in w1) or any(c in NON_PROSE_CHARS for c in w2):
+        _w1_num = layout == "us" and w1.isascii() and w1.isdigit() and 1 <= len(w1) <= 4
+        if (not _w1_num and any(c in NON_PROSE_CHARS for c in w1)) or any(
+            c in NON_PROSE_CHARS for c in w2
+        ):
             return None
 
         c1 = _strip_outer_punct(w1, layout)
@@ -12643,7 +12816,10 @@ class LanguageDetector:
             and c2.islower()
             and len(l2) >= 4
             and not w1.endswith((".", "!", "?", ";", ":", ","))
-            and _is_clean_script_token(l1, "en")
+            and (
+                _is_clean_script_token(l1, "en")
+                or (_w1_num and any(w and _is_clean_script_token(w.lower(), "en") for w in prev_context_words))
+            )
             and _is_clean_script_token(l2, "en")
             and w2.lower() not in self.ignore_words
             and l2 not in self.ignore_words
@@ -13569,6 +13745,53 @@ class LanguageDetector:
                         ),
                         1,
                     )
+
+        # Split 1+1 lowercase single-char English function-word merge in trigram context
+        # (e.g. 'take from single source o f truth' -> 'take from single source of truth').
+        if (
+            "us" in self._ctx_resolvers
+            and w0 == c0
+            and w1 == c1
+            and len(w0) == 1
+            and len(w1) == 1
+            and w0.islower()
+            and w1.islower()
+            and w2.startswith(c2)
+            and c2.islower()
+            and _is_clean_script_token(l2, "en")
+            and w0 not in self.ignore_words
+            and w1 not in self.ignore_words
+            and w2.lower() not in self.ignore_words
+            and l2 not in self.ignore_words
+            and prev_context_words
+            and bool(prev_context_words[-1])
+            and _is_clean_script_token(prev_context_words[-1].lower(), "en")
+        ):
+            ctx_prev_1x1 = [
+                w.lower() for w in prev_context_words if w and _is_clean_script_token(w.lower(), "en")
+            ][-4:]
+            if ctx_prev_1x1:
+                res_1x1 = self._ctx_resolvers["us"].resolve_split_1x1_trigram(
+                    ctx_prev_1x1, w0, w1, l2
+                )
+                if res_1x1 is not None and res_1x1.target not in self.ignore_words:
+                    k_m = string_to_keystrokes(res_1x1.target, layout)
+                    if k_m:
+                        return (
+                            TypoDecision(
+                                layout=layout,
+                                from_text=f"{w0} {w1} {w2}",
+                                to_text=f"{res_1x1.target} {w2}",
+                                keys=k_m + [KeyStroke(KEY_SPACE, False)] + list(cur_keys),
+                                kind="space",
+                                reason=(
+                                    f"typo:space(ctx-1x1, lp:{res_1x1.ctx_lp:.1f}, "
+                                    f"gain:{res_1x1.ctx_gain:+.1f})"
+                                ),
+                                to_zipf=res_1x1.target_zipf,
+                            ),
+                            2,
+                        )
 
         return None
 

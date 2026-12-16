@@ -7872,6 +7872,140 @@ class TestDetector(unittest.TestCase):
                     f"False positive trailing-consonant merge on {w1!r} {w2!r}: {res}",
                 )
 
+    def test_single_word_apostrophe_oov_sub_split_and_hyphen_prefix_fixes_and_safety(self) -> None:
+        """Unit positive & negative safety checks for 'ist's'/'sisn't'/'odens't', 'stucj',
+        'singlee', 'filledwith', Hebrew 8+ char non-morph swap 'אווטמציה', IL hyphen prefix
+        peeling '-ערקקמ', and 'dependebot'/'dependabot' safety."""
+        for lay, typed, expected in [
+            ("us", "stucj", "stuck"),
+            ("us", "ist's", "it's"),
+            ("us", "sisn't", "isn't"),
+            ("us", "odens't", "doesn't"),
+            ("us", "singlee", "single"),
+            ("il", "אווטמציה", "אוטומציה"),
+        ]:
+            with self.subTest(minor=(lay, typed)):
+                res = self.det.suggest_minor_typo(string_to_keystrokes(typed, lay), lay)
+                self.assertIsNotNone(res, f"Expected minor typo fix for {typed!r}")
+                assert res is not None
+                self.assertEqual(res.to_text, expected)
+
+        split_res = self.det.suggest_missing_space_typo(
+            string_to_keystrokes("filledwith", "us"), "us"
+        )
+        self.assertIsNotNone(split_res)
+        assert split_res is not None
+        self.assertEqual(split_res.to_text, "filled with")
+
+        dec_hy = self.det.detect(string_to_keystrokes("-ערקקמ", "il"), "il", ["us", "il"])
+        self.assertIsNotNone(dec_hy)
+        assert dec_hy is not None
+        self.assertEqual(dec_hy.to_layout, "us")
+        self.assertEqual(dec_hy.to_text, "-green")
+
+        for safe_en in (
+            "xkill", "xauth", "fstat", "ctime",
+            "sit's", "lest's", "IST's", "list's", "first's", "want's", "shan't",
+            "employee", "trainee", "tailscale", "posthog", "redport", "listgen",
+            "dependabot", "dependebot",
+        ):
+            with self.subTest(neg_us=safe_en):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_en, "us"), "us"),
+                    f"False positive suggest_minor_typo on {safe_en!r}",
+                )
+                self.assertIsNone(
+                    self.det.suggest_missing_space_typo(string_to_keystrokes(safe_en, "us"), "us"),
+                    f"False positive suggest_missing_space_typo on {safe_en!r}",
+                )
+
+        for safe_split in ("keyboard", "workstation", "download", "understand", "filled"):
+            with self.subTest(neg_split=safe_split):
+                self.assertIsNone(
+                    self.det.suggest_missing_space_typo(string_to_keystrokes(safe_split, "us"), "us"),
+                    f"False positive split on {safe_split!r}",
+                )
+
+        for safe_il in ("במכניסים", "הושלישית"):
+            with self.subTest(neg_il=safe_il):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_il, "il"), "il"),
+                    f"False positive Hebrew morph-protected swap on {safe_il!r}",
+                )
+
+        for lay, safe_flag in [
+            ("il", "-שלום"),
+            ("il", "--ערקקמ"),
+            ("il", "-כן"),
+            ("il", "-שפן"),
+            ("us", "-rf"),
+            ("us", "-la"),
+            ("us", "-v"),
+        ]:
+            with self.subTest(neg_flag=(lay, safe_flag)):
+                self.assertIsNone(
+                    self.det.detect(string_to_keystrokes(safe_flag, lay), lay, ["us", "il"]),
+                    f"False positive layout switch on hyphenated token {safe_flag!r}",
+                )
+
+    def test_hebrew_space_shift_and_english_1x1_context_safety(self) -> None:
+        """Hebrew single-letter context space shift ('עכשיו עניתי ע לזה' -> 'על זה')
+        and English 1+1 trigram merge ('take from single source o f truth' -> 'of truth'),
+        with letter-index and variable/option reference protections."""
+        ss_he = self.det.suggest_space_shift_typo(
+            string_to_keystrokes("ע", "il"),
+            string_to_keystrokes("לזה", "il"),
+            "il",
+            prev_context_words=("עכשיו", "עניתי"),
+        )
+        self.assertIsNotNone(ss_he)
+        assert ss_he is not None
+        self.assertEqual(ss_he.to_text, "על זה")
+
+        for prev_he in ("סעיף", "עמוד", "בסעיף", "אות"):
+            with self.subTest(neg_he_ss=prev_he):
+                self.assertIsNone(
+                    self.det.suggest_space_shift_typo(
+                        string_to_keystrokes("ע", "il"),
+                        string_to_keystrokes("לזה", "il"),
+                        "il",
+                        prev_context_words=(prev_he,),
+                    ),
+                    f"False positive Hebrew space shift after {prev_he!r}",
+                )
+
+        tri_1x1 = self.det.suggest_trigram_context_typo(
+            string_to_keystrokes("o", "us"),
+            string_to_keystrokes("f", "us"),
+            string_to_keystrokes("truth", "us"),
+            "us",
+            prev_context_words=("take", "from", "single", "source"),
+        )
+        self.assertIsNotNone(tri_1x1)
+        assert tri_1x1 is not None
+        self.assertEqual(tri_1x1[0].to_text, "of truth")
+        self.assertEqual(tri_1x1[1], 2)
+
+        for prev_1x1, w0, w1, w2 in [
+            (("option",), "o", "f", "is"),
+            (("plan",), "b", "e", "ready"),
+            (("values",), "x", "y", "are"),
+            (("for",), "i", "n", "range"),
+            (("letter",), "o", "f", "the"),
+            (("flag",), "o", "n", "is"),
+        ]:
+            with self.subTest(neg_1x1=(prev_1x1, w0, w1, w2)):
+                self.assertIsNone(
+                    self.det.suggest_trigram_context_typo(
+                        string_to_keystrokes(w0, "us"),
+                        string_to_keystrokes(w1, "us"),
+                        string_to_keystrokes(w2, "us"),
+                        "us",
+                        prev_context_words=prev_1x1,
+                    ),
+                    f"False positive 1+1 merge on {prev_1x1} {w0} {w1} {w2}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

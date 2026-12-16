@@ -6368,6 +6368,112 @@ class TestDaemonPassthrough(unittest.TestCase):
                     )
                 self.assertEqual(d.text, expected)
 
+    def test_plain_backspace_rephrase_and_edit_ttl_expiry(self) -> None:
+        """Plain Backspace to rephrase a sentence must NOT suppress the fixed typo on later
+        words, immediate intentional retypes ('syntadx', 'hello ,world') still suppress,
+        and temporary 'edited-retyped' suppressions expire after _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S."""
+        from retype.daemon import _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S
+
+        # 1) Plain Backspace rephrasing ('syntadx ' -> 'syntax ' -> Backspace x7 -> 'the format syntadx ')
+        d1, dm1 = self._make_daemon("us")
+        dm1.process_events(_tap_keystrokes(d1, string_to_keystrokes("syntadx", "us"), trailing_space=True))
+        self.assertEqual(d1.text, "syntax ")
+        bs1 = []
+        for _ in range(7):
+            bs1.append(d1.physical_event(KEY_BACKSPACE, 1))
+            bs1.append(d1.physical_event(KEY_BACKSPACE, 0))
+        dm1.process_events(bs1)
+        d1.text = ""
+        for w in ("the", "format", "syntadx"):
+            dm1.process_events(_tap_keystrokes(d1, string_to_keystrokes(w, "us"), trailing_space=True))
+        self.assertEqual(d1.text, "the format syntax ")
+
+        # 2) Immediate Backspace retype STILL suppresses ('syntadx' and multi-word 'hello ,world')
+        d2, dm2 = self._make_daemon("us")
+        dm2.process_events(_tap_keystrokes(d2, string_to_keystrokes("syntadx", "us"), trailing_space=True))
+        self.assertEqual(d2.text, "syntax ")
+        bs2 = []
+        for _ in range(7):
+            bs2.append(d2.physical_event(KEY_BACKSPACE, 1))
+            bs2.append(d2.physical_event(KEY_BACKSPACE, 0))
+        dm2.process_events(bs2)
+        d2.text = ""
+        dm2.process_events(_tap_keystrokes(d2, string_to_keystrokes("syntadx", "us"), trailing_space=True))
+        dm2.process_events(_tap_keystrokes(d2, string_to_keystrokes("and", "us"), trailing_space=True))
+        dm2.process_events(_tap_keystrokes(d2, string_to_keystrokes("syntadx", "us"), trailing_space=True))
+        self.assertEqual(d2.text, "syntadx and syntadx ")
+
+        d2c, dm2c = self._make_daemon("us")
+        for w in ("hello", ",world"):
+            dm2c.process_events(_tap_keystrokes(d2c, string_to_keystrokes(w, "us"), trailing_space=True))
+        self.assertEqual(d2c.text, "hello, world ")
+        bs2c = []
+        for _ in range(len("hello, world ")):
+            bs2c.append(d2c.physical_event(KEY_BACKSPACE, 1))
+            bs2c.append(d2c.physical_event(KEY_BACKSPACE, 0))
+        dm2c.process_events(bs2c)
+        d2c.text = ""
+        for w in ("hello", ",world"):
+            dm2c.process_events(_tap_keystrokes(d2c, string_to_keystrokes(w, "us"), trailing_space=True))
+        self.assertEqual(d2c.text, "hello ,world ")
+
+        # 3) Temporary 'edited-retyped' suppression expires after _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S (120s)
+        for typo_w, fixed_w in [("decisino", "decision"), ("teh", "the")]:
+            with self.subTest(ttl_word=typo_w):
+                clk = [1000.0]
+                with patch("time.monotonic", side_effect=lambda: clk[0]):
+                    d3, dm3 = self._make_daemon("us")
+                    dm3.process_events(
+                        _tap_keystrokes(d3, string_to_keystrokes(typo_w, "us"), trailing_space=True)
+                    )
+                    self.assertEqual(d3.text, f"{fixed_w} ")
+                    clk[0] = 1001.0
+                    dm3.process_events([d3.physical_event(KEY_LEFT, 1), d3.physical_event(KEY_LEFT, 0)])
+                    d3.text = ""
+                    dm3.process_events(
+                        _tap_keystrokes(d3, string_to_keystrokes("for", "us"), trailing_space=True)
+                    )
+                    dm3.process_events(
+                        _tap_keystrokes(d3, string_to_keystrokes(typo_w, "us"), trailing_space=True)
+                    )
+                    self.assertEqual(d3.text, f"for {typo_w} ")
+                    clk[0] = 1060.0
+                    dm3.process_events(
+                        _tap_keystrokes(d3, string_to_keystrokes(typo_w, "us"), trailing_space=True)
+                    )
+                    self.assertEqual(d3.text, f"for {typo_w} {typo_w} ")
+                    clk[0] = 1001.0 + _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S + 5.0
+                    dm3.process_events(
+                        _tap_keystrokes(d3, string_to_keystrokes(typo_w, "us"), trailing_space=True)
+                    )
+                    self.assertEqual(d3.text, f"for {typo_w} {typo_w} {fixed_w} ")
+
+    def test_triaged_report_fixes_and_dependebot_safety_daemon_replay(self) -> None:
+        """End-to-end daemon passthrough replays for newly resolved US and Hebrew report
+        error classes plus dependebot negative safety."""
+        for layout, typed_sentence, expected in [
+            ("us", "produce the 6 digigt code", "produce the 6 digit code "),
+            ("us", "claire sisn't stucj", "claire isn't stuck "),
+            ("us", "the US number odens't matter", "the US number doesn't matter "),
+            ("us", "or ist's here", "or it's here "),
+            ("us", "take from singlee source o f truth", "take from single source of truth "),
+            ("us", "it has filledwith e.g.", "it has filled with e.g. "),
+            ("us", "what weent well", "what went well "),
+            ("us", "the ones you finshed", "the ones you finished "),
+            ("us", "confirm that dependebot would", "confirm that dependebot would "),
+            ("il", "אלטרנטיבה יותר זולה -ערקקמ שפן", "אלטרנטיבה יותר זולה -green api "),
+            ("il", "איך אתה עושה את הז היום", "איך אתה עושה את זה היום "),
+            ("il", "עכשיו עניתי ע לזה", "עכשיו עניתי על זה "),
+            ("il", "מדברים אווטמציה", "מדברים אוטומציה "),
+        ]:
+            with self.subTest(layout=layout, sentence=typed_sentence):
+                d, dm = self._make_daemon(layout)
+                for w in typed_sentence.split(" "):
+                    dm.process_events(
+                        _tap_keystrokes(d, string_to_keystrokes(w, layout), trailing_space=True)
+                    )
+                self.assertEqual(d.text, expected)
+
 
 class TestEnglishOnlyMode(unittest.TestCase):
     """Single-layout English-only mode (['us']): local typo correction with zero layout switches."""

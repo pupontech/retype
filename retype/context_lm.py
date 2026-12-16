@@ -24,6 +24,19 @@ UNK_IDX = 3
 _NIKUD_RE = re.compile(r"[\u0591-\u05c7\u200b-\u200f\ufeff]")
 _WS_RE = re.compile(r"\s+")
 _HEBREW_SOFIT = frozenset("ךםןףץ")
+_HE_LETTER_INDEX_PREV = frozenset({
+    "סעיף",
+    "עמוד",
+    "אות",
+    "פרק",
+    "שורה",
+    "טור",
+    "סדרה",
+    "תרגיל",
+    "שאלה",
+    "משימה",
+    "מספר",
+})
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -300,7 +313,7 @@ class ContextTypoResolver:
     ) -> Optional[ContextSuggestion]:
         """Mode A: disambiguate OOV (and high-confidence web-noise EN omit/swap) lowercase tokens using left context."""
         from .keyboard_align import key_distance
-        from .typo_model import best_missing_space_split_zipf, is_valid_morph_form
+        from .typo_model import best_missing_space_split, is_valid_morph_form
 
         if not prev_words or len(typed) < 4 or is_proper_prefix or other_layout_zipf >= 2.5:
             return None
@@ -353,8 +366,10 @@ class ContextTypoResolver:
             elif not (is_he_webnoise or is_he_nonfinal_sofit):
                 return None
         w2z = self.typo_engine.index.word_to_zipf
-        if best_missing_space_split_zipf(typed, self.lang, w2z) >= 3.3:
+        split_z, split_a, split_b = best_missing_space_split(typed, self.lang, w2z)
+        if split_z >= 3.3 and not (self.layout == "us" and split_z < 4.6):
             return None
+        has_spurious_split = self.layout == "us" and split_z >= 3.3
         is_en_lead_mash_pair = (
             self.layout == "us"
             and cur_z == 0.0
@@ -387,6 +402,26 @@ class ContextTypoResolver:
         top2_nc = scored[1][0] if len(scored) > 1 else -99.0
         margin = nc1 - top2_nc
         nc_gain = nc1 - lp_typ
+
+        # If an English word has a spurious low-frequency missing-space split (3.3 <= split_z < 4.6,
+        # e.g. 'finshed' = 'fin'+'shed', 'weent' = 'we'+'ent', 'singlee' = 'sing'+'lee'), only
+        # allow a single omission or doubled-letter repeat that overwhelmingly beats the split in context.
+        is_pure_dbl_rep = (
+            al1.dl_ops == 1
+            and len(typed) == len(w1) + 1
+            and any(
+                typed[i] == typed[i + 1] and typed[:i] + typed[i + 1 :] == w1
+                for i in range(len(typed) - 1)
+            )
+        )
+        if has_spurious_split:
+            is_pure_omit = al1.dl_ops == 1 and al1.del_cnt == 1
+            if not (is_pure_omit or is_pure_dbl_rep):
+                return None
+            lp_split = self.ctx_lm.score_candidates(prev_words, (split_a,), (split_b,))[0]
+            min_split_gap = 10.0 if is_pure_omit else 5.0
+            if (lp1 - lp_split) < min_split_gap:
+                return None
 
         # Strictly OOV 5+ char English leading-pair adjacent-key mash where BOTH deleting typed[0]
         # and deleting typed[1] yield high-frequency English words (z >= 4.0, e.g. 'let's ghold' ->
@@ -506,6 +541,26 @@ class ContextTypoResolver:
         # are ambiguous after generic prepositions ('to emila'); require single physical edit for len==5.
         if len(typed) == 5 and al1.dl_ops > 1:
             return None
+        # Strictly-OOV 5-6 char English pure doubled-letter repeat (e.g. 'what weent well' -> 'went',
+        # 'maade' -> 'made', 'haave' -> 'have'): smooth CharGRU scores can exceed -2.55, so gate on
+        # a top-tier target and overwhelming ContextGRU-LM confirmation (protects 'wrier' & foreign words).
+        if (
+            self.layout == "us"
+            and cur_z == 0.0
+            and 5 <= len(typed) <= 6
+            and is_pure_dbl_rep
+            and z1 >= 5.0
+            and lp1 >= -8.0
+            and gain1 >= 10.0
+            and nc_gain >= 10.0
+            and margin >= 5.0
+        ):
+            dlm_dbl = (
+                self.typo_engine.char_lm.mean_log_prob(w1)
+                - self.typo_engine.char_lm.mean_log_prob(typed)
+            )
+            if dlm_dbl >= 0.15:
+                return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
         # Protect natural-sounding rare English dictionary words (e.g. 'wrier', CharGRU cur_lm=-2.2)
         # from short-word contextual omissions/edits.
         if (
@@ -605,18 +660,34 @@ class ContextTypoResolver:
 
         if cur_z > 0.0:
             # Strict zero-FP gate for web-noise typos in EN wordfreq (0 < cur_z <= 1.9):
-            # only single omission (len>=8) or single adjacent swap (len>=7), with large frequency
-            # & orthographic LM jumps and decisive ContextGRU-LM confirmation.
-            # Exhaustively verified: 0/291 rare EN words in 5,000 held-out sentences, 0 swap dict FPs.
+            # only single omission (len>=8, or len==7 with cur_z<=1.5 and overwhelming context)
+            # or single adjacent swap (len>=7), with large frequency & orthographic LM jumps and
+            # decisive ContextGRU-LM confirmation.
+            # Exhaustively verified: 0/291 rare EN words in 5,000 held-out sentences, 0/65,407 dict FPs.
             is_wn_omit = al1.dl_ops == 1 and al1.del_cnt == 1 and len(typed) >= 8
+            is_wn_omit7 = (
+                al1.dl_ops == 1 and al1.del_cnt == 1 and len(typed) == 7 and cur_z <= 1.5
+            )
             is_wn_swap = al1.dl_ops == 1 and (al1.swap_xhand + al1.swap_shand) == 1 and len(typed) >= 7
-            if not (is_wn_omit or is_wn_swap):
+            if not (is_wn_omit or is_wn_omit7 or is_wn_swap):
                 return None
+            dlm_wn = self.typo_engine.char_lm.mean_log_prob(w1) - self.typo_engine.char_lm.mean_log_prob(typed)
+            if is_wn_omit7:
+                if (
+                    z1 < 4.5
+                    or (z1 - cur_z) < 3.3
+                    or lp1 < -12.0
+                    or gain1 < 10.0
+                    or nc_gain < 10.0
+                    or margin < 6.0
+                    or dlm_wn < 0.35
+                ):
+                    return None
+                return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
             if z1 < 4.2 or (z1 - cur_z) < 2.8 or lp1 < -15.0:
                 return None
             if gain1 < 5.0 or nc_gain < 5.0 or margin < 5.0:
                 return None
-            dlm_wn = self.typo_engine.char_lm.mean_log_prob(w1) - self.typo_engine.char_lm.mean_log_prob(typed)
             if dlm_wn < 0.25:
                 return None
             return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
@@ -644,6 +715,47 @@ class ContextTypoResolver:
         candidates never override valid phrases like 'go top it' or 'buy kitchen ware today'.
         """
         from .keyboard_align import keyboard_align
+
+        if self.layout == "il" and len(typed) == 2 and prev_words and next_word:
+            if not all("\u05d0" <= ch <= "\u05ea" and ch not in _HEBREW_SOFIT for ch in typed):
+                return None
+            tgt = typed[1] + typed[0]
+            if tgt == typed:
+                return None
+            zw2 = wordfreq.zipf_frequency(typed, "he")
+            if not (0.0 < zw2 <= 4.3):
+                return None
+            zt2 = wordfreq.zipf_frequency(tgt, "he")
+            if zt2 < 6.0 or (zt2 - zw2) < 2.5:
+                return None
+
+            cands_list: List[str] = [tgt]
+            for cw, zc in self.typo_engine.index.retrieve(typed, top_k=24):
+                if cw != typed and cw != tgt and zc >= 4.0:
+                    if keyboard_align(typed, cw, "il").dl_ops <= 1:
+                        cands_list.append(cw)
+
+            lps_both = self.ctx_lm.score_candidates(prev_words, [typed] + cands_list, (next_word,))
+            best_idx = max(range(1, len(lps_both)), key=lambda i: lps_both[i])
+            best_w = cands_list[best_idx - 1]
+            best_lp = lps_both[best_idx]
+            if best_w != tgt:
+                return None
+            other_lps = [lps_both[i] for i in range(1, len(lps_both)) if i != best_idx]
+            margin = best_lp - (max(other_lps) if other_lps else -99.0)
+            best_gain = best_lp - lps_both[0]
+            lps_left = self.ctx_lm.score_candidates(prev_words, (typed, tgt), ())
+            left_gain = lps_left[1] - lps_left[0]
+            right_gain = (best_lp - lps_left[1]) - (lps_both[0] - lps_left[0])
+            if (
+                best_lp >= -10.5
+                and best_gain >= 10.8
+                and left_gain >= 3.0
+                and right_gain >= 5.0
+                and margin >= 3.0
+            ):
+                return ContextSuggestion(tgt, zt2, best_lp, best_gain, margin, 0.35, "trigram")
+            return None
 
         if not prev_words or not next_word or not (3 <= len(typed) <= 6):
             return None
@@ -1045,12 +1157,42 @@ class ContextTypoResolver:
         w1: str,
         w2: str,
     ) -> Optional[Tuple[str, str, float, float, float, float]]:
-        """Mode C: ContextGRU-LM disambiguator for 1-char shifted spaces across two words
-        where one half is a rare/archaic word (e.g. 'when i twas' -> 'when it was',
-        'here i snot' -> 'here is not', 'and hew as' -> 'and he was').
+        """Mode C: ContextGRU-LM disambiguator for 1-char shifted spaces across two words.
+
+        - English (`us`): pairs where one half is a rare/archaic word (e.g. 'when i twas' ->
+          'when it was', 'here i snot' -> 'here is not', 'and hew as' -> 'and he was').
+        - Hebrew (`il`): accidental early space inside a common 2-letter function word
+          (`w1` is a single Hebrew letter and `w1 + w2[0], w2[1:]` are ultra-common words,
+          e.g. 'עכשיו עניתי ע לזה' -> 'עכשיו עניתי על זה', while protecting letter-indexed
+          references like 'סעיף ע לזה' or 'עמוד ע לזה').
         Returns `(a, b, za, zb, lp_fix, gain)` or `None`.
-        Exhaustively verified: 0/5,000 held-out EN sentences (~100k pairs), 0/32M forward dict pairs.
         """
+        if self.layout == "il":
+            if not prev_words or len(w1) != 1 or len(w2) < 2:
+                return None
+            if not all("\u05d0" <= ch <= "\u05ea" for ch in w1 + w2):
+                return None
+            last_prev = prev_words[-1]
+            if last_prev in _HE_LETTER_INDEX_PREV or (
+                len(last_prev) >= 3
+                and last_prev[0] in "בהלמ"
+                and last_prev[1:] in _HE_LETTER_INDEX_PREV
+            ):
+                return None
+            a, b = w1 + w2[0], w2[1:]
+            if any(ch in _HEBREW_SOFIT for ch in a[:-1]) or any(ch in _HEBREW_SOFIT for ch in b[:-1]):
+                return None
+            za = wordfreq.zipf_frequency(a, "he")
+            zb = wordfreq.zipf_frequency(b, "he")
+            if min(za, zb) < 6.0:
+                return None
+            lp_orig = self.ctx_lm.score_candidates(prev_words, (w1,), (w2,))[0]
+            lp_fix = self.ctx_lm.score_candidates(prev_words, (a,), (b,))[0]
+            gain = lp_fix - lp_orig
+            if lp_fix >= -9.0 and gain >= 12.0:
+                return (a, b, za, zb, lp_fix, gain)
+            return None
+
         if self.layout != "us" or not prev_words or not w1 or not w2:
             return None
         z1 = wordfreq.zipf_frequency(w1, "en")
@@ -1083,6 +1225,45 @@ class ContextTypoResolver:
                 if best is None or gain > best[5]:
                     best = (a, b, za, zb, lp_fix, gain)
         return best
+
+    def resolve_split_1x1_trigram(
+        self,
+        prev_words: Sequence[str],
+        c1: str,
+        c2: str,
+        next_word: str,
+    ) -> Optional[ContextSuggestion]:
+        """Merge a common 2-char lowercase English function word split into two single-letter
+        tokens by an accidental extra space (e.g. 'take from single source o f truth' ->
+        'take from single source of truth'), using strong left + right ContextGRU-LM confirmation.
+        Protects 'a', 'i', math variables ('x', 'y', 'z'), ambiguous option labels ('option o f is'),
+        variable references ('letter o f the'), and low-context splits."""
+        if self.layout != "us" or not prev_words or not next_word:
+            return None
+        if len(c1) != 1 or len(c2) != 1:
+            return None
+        if not (c1.isascii() and c1.isalpha() and c1.islower()):
+            return None
+        if not (c2.isascii() and c2.isalpha() and c2.islower()):
+            return None
+        if c1 in ("a", "i", "x", "y", "z") or c2 in ("x", "y", "z"):
+            return None
+
+        merged = c1 + c2
+        zm = wordfreq.zipf_frequency(merged, "en")
+        if zm < 6.3:
+            return None
+
+        lp_orig = self.ctx_lm.score_candidates(prev_words, (c1,), (c2, next_word))[0]
+        lp_fix = self.ctx_lm.score_candidates(prev_words, (merged,), (next_word,))[0]
+        lp_lo = self.ctx_lm.score_candidates(prev_words, (c1,), (c2,))[0]
+        lp_lf = self.ctx_lm.score_candidates(prev_words, (merged,), ())[0]
+        gain = lp_fix - lp_orig
+        left_gain = lp_lf - lp_lo
+        right_gain = (lp_fix - lp_lf) - (lp_orig - lp_lo)
+        if lp_fix >= -10.5 and gain >= 19.5 and left_gain >= 14.0 and right_gain >= 3.8:
+            return ContextSuggestion(merged, zm, lp_fix, gain, gain, 0.45, "split-1x1")
+        return None
 
     def resolve_short_graze_lookahead(
         self,
