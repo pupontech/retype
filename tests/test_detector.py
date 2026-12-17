@@ -8006,6 +8006,178 @@ class TestDetector(unittest.TestCase):
                     f"False positive 1+1 merge on {prev_1x1} {w0} {w1} {w2}",
                 )
 
+    def test_triaged_reports_126_to_160_detector_and_safety(self) -> None:
+        """Regression + zero-FP safety checks for triaged reports #126-#160:
+        - #126: US prefix detector abstains on comma-terminated slang ('jsr,', 'cpu,', 'tbh,')
+          while full-word detection still switches real Hebrew words with comma ('vrn,').
+        - #129/#131: 6-char rot3 ('stipre' -> 'stripe') and lower-Zipf long anagram ('epxlinaer' -> 'explainer').
+        - #142: hardware-mashed 2-char stem `'s` swaps ('ti's' -> 'it's', 'eh's' -> 'he's'); unmashed/title stay None.
+        - #144: spaced apostrophe contractions ('that 's' -> 'that's', 'don 't' -> 'don't', etc.) + quote safety.
+        - #146: silent-e + '-ing' ('manageing' -> 'managing') while protecting exceptions ('ageing', 'dyeing', etc.).
+        - #149: hardware-mashed 5-char trailing graze ('pagef' -> 'page'); unmashed/non-trailing mash stay None.
+        - #152: internal '[' bracket graze ('exp[loratory,', 'dep[recated') + 'wit hteh' -> 'with the' while protecting arrays.
+        - #153: Hebrew back-correction for low-Zipf/short words ('dga' -> 'געש').
+        - #160: 5-char internal insertion ('whajt' -> 'what') while protecting real 5-char words."""
+        # #126: prefix abstains on comma-terminated US slang, full-word switches real HE word with comma
+        for us_comma in ("jsr,", "cpu,", "tbh,"):
+            with self.subTest(neg_prefix_comma=us_comma):
+                self.assertIsNone(
+                    self.det.detect_prefix(
+                        string_to_keystrokes(us_comma, "us"), "us", ["us", "il"], context_words=1
+                    )
+                )
+        sw_he_comma = self.det.detect(
+            string_to_keystrokes("vrn,", "us"), "us", ["us", "il"], context_words=1
+        )
+        self.assertIsNotNone(sw_he_comma)
+        assert sw_he_comma is not None
+        self.assertEqual(sw_he_comma.to_layout, "il")
+        self.assertEqual(sw_he_comma.to_text, "הרמת")
+
+        # #129 & #131: rot3 ('stipre' -> 'stripe') and 8+ char anagram ('epxlinaer' -> 'explainer')
+        for raw, expected in [("stipre", "stripe"), ("epxlinaer", "explainer")]:
+            with self.subTest(rollover=raw):
+                res = self.det.suggest_minor_typo(string_to_keystrokes(raw, "us"), "us")
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.kind, "rollover")
+                self.assertEqual(res.to_text, expected)
+        for safe_r in ("sublet", "settop", "forbit", "preact", "strset"):
+            with self.subTest(neg_rot=safe_r):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_r, "us"), "us")
+                )
+
+        # #142: hardware-mashed 2-char stem 's swaps + unmashed/title/open-quote safety
+        for raw_m, exp_m in [("ti's", "it's"), ("eh's", "he's")]:
+            with self.subTest(mashed_swap=raw_m):
+                res = self.det.suggest_minor_typo(
+                    string_to_keystrokes(raw_m, "us"), "us", mash_pairs=((0, 1),)
+                )
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.to_text, exp_m)
+        for safe_unmashed in ("ti's", "eh's", "TI's", "Ti's"):
+            with self.subTest(neg_unmashed=safe_unmashed):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_unmashed, "us"), "us")
+                )
+        self.assertIsNone(
+            self.det.suggest_minor_typo(
+                string_to_keystrokes("ti's", "us"),
+                "us",
+                open_single_quote=True,
+                mash_pairs=((0, 1),),
+            )
+        )
+
+        # #144: spaced apostrophe contractions + safety
+        for w1, w2, exp_ap in [
+            ("that", "'s", "that's"),
+            ("don", "'t", "don't"),
+            ("you", "'re", "you're"),
+            ("I", "'m", "I'm"),
+        ]:
+            with self.subTest(spaced_apos=(w1, w2)):
+                res = self.det.suggest_space_shift_typo(
+                    string_to_keystrokes(w1, "us"), string_to_keystrokes(w2, "us"), "us"
+                )
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.to_text, exp_ap)
+        self.assertIsNone(
+            self.det.suggest_space_shift_typo(
+                string_to_keystrokes("that", "us"),
+                string_to_keystrokes("'s", "us"),
+                "us",
+                open_single_quote=True,
+            )
+        )
+        for w1_n, w2_n in [("that", "'s'"), ("check", "'s")]:
+            with self.subTest(neg_spaced_apos=(w1_n, w2_n)):
+                self.assertIsNone(
+                    self.det.suggest_space_shift_typo(
+                        string_to_keystrokes(w1_n, "us"), string_to_keystrokes(w2_n, "us"), "us"
+                    )
+                )
+
+        # #146: silent-e + '-ing' typos + exceptions safety
+        for raw_ing, exp_ing in [
+            ("manageing", "managing"),
+            ("createing", "creating"),
+            ("changeing", "changing"),
+        ]:
+            with self.subTest(silent_e_ing=raw_ing):
+                res = self.det.suggest_minor_typo(string_to_keystrokes(raw_ing, "us"), "us")
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.to_text, exp_ing)
+        for safe_ing in ("ageing", "dyeing", "singeing", "agreeing", "canoeing", "routeing"):
+            with self.subTest(neg_ing=safe_ing):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_ing, "us"), "us")
+                )
+
+        # #149: mashed 5-char trailing graze ('pagef' -> 'page') + unmashed/C-id safety
+        res_pg = self.det.suggest_minor_typo(
+            string_to_keystrokes("pagef", "us"), "us", mash_pairs=((2, 3), (3, 4))
+        )
+        self.assertIsNotNone(res_pg)
+        assert res_pg is not None
+        self.assertEqual(res_pg.to_text, "page")
+        self.assertIsNone(self.det.suggest_minor_typo(string_to_keystrokes("pagef", "us"), "us"))
+        self.assertIsNone(
+            self.det.suggest_minor_typo(
+                string_to_keystrokes("pagef", "us"), "us", mash_pairs=((0, 1),)
+            )
+        )
+        for safe_5c in ("openf", "seekp"):
+            with self.subTest(neg_5c=safe_5c):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_5c, "us"), "us")
+                )
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(
+                        string_to_keystrokes(safe_5c, "us"), "us", mash_pairs=((3, 4),)
+                    )
+                )
+
+        # #152: internal '[' bracket graze, 'wit hteh' -> 'with the', and array indexing safety
+        for raw_br, exp_br in [("exp[loratory,", "exploratory,"), ("dep[recated", "deprecated")]:
+            with self.subTest(bracket_graze=raw_br):
+                res = self.det.suggest_minor_typo(string_to_keystrokes(raw_br, "us"), "us")
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.to_text, exp_br)
+        for safe_br in ("arr[idx]", "dp[index", "exp[val"):
+            with self.subTest(neg_br=safe_br):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_br, "us"), "us")
+                )
+        res_wh = self.det.suggest_space_shift_typo(
+            string_to_keystrokes("wit", "us"), string_to_keystrokes("hteh", "us"), "us"
+        )
+        self.assertIsNotNone(res_wh)
+        assert res_wh is not None
+        self.assertEqual(res_wh.to_text, "with the")
+
+        # #153: Hebrew back_correct_keys for 'dga' -> 'געש'
+        bk_dga = self.det.back_correct_keys(string_to_keystrokes("dga", "us"), "us", "il")
+        self.assertIsNotNone(bk_dga)
+        assert bk_dga is not None
+        self.assertEqual(render_keystrokes(bk_dga, "il"), "געש")
+
+        # #160: 5-char internal insertion ('whajt' -> 'what') + real 5-char word safety
+        res_whj = self.det.suggest_minor_typo(string_to_keystrokes("whajt", "us"), "us")
+        self.assertIsNotNone(res_whj)
+        assert res_whj is not None
+        self.assertEqual(res_whj.to_text, "what")
+        for safe_5 in ("chart", "what", "shaft"):
+            with self.subTest(neg_5=safe_5):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(string_to_keystrokes(safe_5, "us"), "us")
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

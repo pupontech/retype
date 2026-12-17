@@ -1217,6 +1217,11 @@ class RetypeDaemon:
                 if len(rendered) <= 6
                 else (3.5 if len(rendered) <= 8 else (2.6 if closed_punct else 3.0))
             )
+            if typo.kind == "rollover" and not self.detector.is_deep_prefix(keys, current_layout):
+                if len(rendered) == 6:
+                    min_idle_z = min(min_idle_z, 3.4)
+                elif len(rendered) >= 8:
+                    min_idle_z = min(min_idle_z, 2.4)
             final_char_ok = bool(typo.to_text) and (
                 typo.to_text[-1].lower() == rendered[-1].lower()
                 or (
@@ -1423,7 +1428,11 @@ class RetypeDaemon:
                 if typo is None or typo.kind in ("omit", "repeat", "insert"):
                     ctx_prev_sp_idle = self._recent_context_words(prior_chain, current_layout, exclude_tail=1)
                     space_typo = self.detector.suggest_space_shift_typo(
-                        prev_w.keys, keys, current_layout, prev_context_words=ctx_prev_sp_idle
+                        prev_w.keys,
+                        keys,
+                        current_layout,
+                        prev_context_words=ctx_prev_sp_idle,
+                        open_single_quote=self._open_single_quote,
                     )
                     if (
                         space_typo is not None
@@ -2429,7 +2438,11 @@ class RetypeDaemon:
                     ctx_prev_sp = self._recent_context_words(prior_chain, current_layout, exclude_tail=1)
                     space_typo = (
                         self.detector.suggest_space_shift_typo(
-                            prev_w.keys, keys, current_layout, prev_context_words=ctx_prev_sp
+                            prev_w.keys,
+                            keys,
+                            current_layout,
+                            prev_context_words=ctx_prev_sp,
+                            open_single_quote=was_open_single_quote,
                         )
                         if last_sp < 0 and (typo is None or typo.kind in ("omit", "repeat", "insert"))
                         else None
@@ -2450,6 +2463,12 @@ class RetypeDaemon:
                         delete_typo_count = len(prev_w.keys) + 1 + len(keys)
                         replaced_prev_word = True
                         replaced_prev_count = 1
+                        if (
+                            current_layout == "us"
+                            and rendered.startswith("'")
+                            and not space_typo.to_text.startswith("'")
+                        ):
+                            self._open_single_quote = was_open_single_quote
                     elif typo is None and prev_tail_keys:
                         if not was_open_single_quote:
                             raw_prev_toks = self._recent_raw_tokens(

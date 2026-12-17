@@ -6474,6 +6474,55 @@ class TestDaemonPassthrough(unittest.TestCase):
                     )
                 self.assertEqual(d.text, expected)
 
+    def test_triaged_reports_126_to_160_daemon_replay(self) -> None:
+        """End-to-end daemon passthrough replays for triaged reports #126-#160."""
+        # Space/boundary triggered replays (including #126 FP, #141, #144, #153 back-correction)
+        for typed_sentence, expected_text, expected_layout in [
+            ("let's not use jsr,", "let's not use jsr, ", "us"),
+            ("eplxain how iss it", "explain how is it ", "us"),
+            ("wtf that 's not the", "wtf that's not the ", "us"),
+            ("'that 's'", "'that 's' ", "us"),
+            ("dga nfx", "געש מכס ", "il"),
+        ]:
+            with self.subTest(space_replay=typed_sentence):
+                d, dm = self._make_daemon("us")
+                for w in typed_sentence.split(" "):
+                    dm.process_events(
+                        _tap_keystrokes(d, string_to_keystrokes(w, "us"), trailing_space=True)
+                    )
+                self.assertEqual(d.text, expected_text)
+                self.assertEqual(d.layout, expected_layout)
+
+        # #144: spaced apostrophe merge ('that 's') must reset open-single-quote state so
+        # subsequent quote-sensitive contractions ('ti's' / spaced apos) aren't poisoned.
+        d_q, dm_q = self._make_daemon("us")
+        for w in ("wtf", "that", "'s", "not", "the", "don", "'t"):
+            dm_q.process_events(
+                _tap_keystrokes(d_q, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        self.assertEqual(d_q.text, "wtf that's not the don't ")
+        self.assertFalse(dm_q._open_single_quote)
+
+        # Idle-pause replays (#129 'stipre', #131 'epxlinaer', #145 'neough', #146 'metnast' FP)
+        for prefix_words, idle_tail, should_fix, expected_text in [
+            ((), "stipre", True, "stripe"),
+            ((), "epxlinaer", True, "explainer"),
+            (("it", "was", "fast"), "neough", True, "it was fast enough"),
+            (("whatsapp", "groups", "using"), "metnast", False, "whatsapp groups using metnast"),
+        ]:
+            with self.subTest(idle_replay=(prefix_words, idle_tail)):
+                d_i, dm_i = self._make_daemon("us")
+                for w in prefix_words:
+                    dm_i.process_events(
+                        _tap_keystrokes(d_i, string_to_keystrokes(w, "us"), trailing_space=True)
+                    )
+                dm_i.process_events(
+                    _tap_keystrokes(d_i, string_to_keystrokes(idle_tail, "us"), trailing_space=False)
+                )
+                fixed = dm_i._try_idle_correction(now=dm_i._last_key_time + 0.8)
+                self.assertEqual(fixed, should_fix)
+                self.assertEqual(d_i.text, expected_text)
+
 
 class TestEnglishOnlyMode(unittest.TestCase):
     """Single-layout English-only mode (['us']): local typo correction with zero layout switches."""

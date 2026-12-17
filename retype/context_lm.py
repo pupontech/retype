@@ -367,7 +367,7 @@ class ContextTypoResolver:
                 return None
         w2z = self.typo_engine.index.word_to_zipf
         split_z, split_a, split_b = best_missing_space_split(typed, self.lang, w2z)
-        if split_z >= 3.3 and not (self.layout == "us" and split_z < 4.6):
+        if split_z >= 3.3 and not (self.layout == "us" and split_z < 5.0):
             return None
         has_spurious_split = self.layout == "us" and split_z >= 3.3
         is_en_lead_mash_pair = (
@@ -415,12 +415,24 @@ class ContextTypoResolver:
             )
         )
         if has_spurious_split:
-            is_pure_omit = al1.dl_ops == 1 and al1.del_cnt == 1
-            if not (is_pure_omit or is_pure_dbl_rep):
+            is_pure_omit = split_z < 4.6 and al1.dl_ops == 1 and al1.del_cnt == 1
+            is_pure_dbl = split_z < 4.6 and is_pure_dbl_rep
+            is_pure_swap = (
+                len(typed) >= 6
+                and split_z < 4.6
+                and al1.dl_ops == 1
+                and (al1.swap_xhand + al1.swap_shand) == 1
+            )
+            is_pure_omit2 = len(typed) >= 7 and al1.dl_ops == 2 and al1.del_cnt == 2
+            if not (is_pure_omit or is_pure_dbl or is_pure_swap or is_pure_omit2):
                 return None
             lp_split = self.ctx_lm.score_candidates(prev_words, (split_a,), (split_b,))[0]
-            min_split_gap = 10.0 if is_pure_omit else 5.0
+            min_split_gap = 5.0 if is_pure_dbl else (8.5 if is_pure_omit2 else 10.0)
             if (lp1 - lp_split) < min_split_gap:
+                return None
+            if is_pure_swap and (lp1 < -15.0 or gain1 < 5.0 or nc_gain < 5.0 or margin < 4.0):
+                return None
+            if is_pure_omit2 and (lp1 < -10.0 or gain1 < 12.0 or nc_gain < 10.0 or margin < 7.0):
                 return None
 
         # Strictly OOV 5+ char English leading-pair adjacent-key mash where BOTH deleting typed[0]
@@ -562,13 +574,26 @@ class ContextTypoResolver:
             if dlm_dbl >= 0.15:
                 return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
         # Protect natural-sounding rare English dictionary words (e.g. 'wrier', CharGRU cur_lm=-2.2)
-        # from short-word contextual omissions/edits.
-        if (
-            self.layout == "us"
-            and len(typed) <= 6
-            and self.typo_engine.char_lm.mean_log_prob(typed) > -2.55
-        ):
-            return None
+        # from short-word contextual omissions/edits, except strictly-OOV 6-char pure single swaps
+        # with decisive LM and context confirmation (e.g. 'neough' -> 'enough').
+        if self.layout == "us" and len(typed) <= 6:
+            cur_lm_en = self.typo_engine.char_lm.mean_log_prob(typed)
+            if cur_lm_en > -2.55:
+                if (
+                    len(typed) == 6
+                    and cur_z == 0.0
+                    and al1.dl_ops == 1
+                    and (al1.swap_xhand + al1.swap_shand) == 1
+                    and cur_lm_en <= -2.30
+                    and (self.typo_engine.char_lm.mean_log_prob(w1) - cur_lm_en) >= 0.30
+                    and z1 >= 4.5
+                    and lp1 >= -10.0
+                    and gain1 >= 8.0
+                    and nc_gain >= 8.0
+                    and margin >= 6.0
+                ):
+                    return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+                return None
 
         if self.layout == "il":
             # Orthographically impossible non-final Hebrew sofit contextual recovery (OOV or
@@ -689,8 +714,55 @@ class ContextTypoResolver:
             if gain1 < 5.0 or nc_gain < 5.0 or margin < 5.0:
                 return None
             if dlm_wn < 0.25:
+                if (
+                    is_wn_swap
+                    and z1 >= 4.4
+                    and (z1 - cur_z) >= 3.0
+                    and lp1 >= -12.0
+                    and gain1 >= 9.0
+                    and nc_gain >= 9.0
+                    and margin >= 7.0
+                    and not (typed.endswith("ise") and w1.endswith("ies"))
+                ):
+                    return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
                 return None
             return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+
+        # 6->7 strictly-OOV EN single swap + omission (e.g. 'after tlaing about' -> 'talking')
+        if (
+            self.layout == "us"
+            and len(typed) == 6
+            and len(w1) == 7
+            and al1.dl_ops == 2
+            and al1.del_cnt == 1
+            and (al1.swap_xhand + al1.swap_shand) == 1
+            and al1.cost <= 1.35
+            and z1 >= 4.5
+            and lp1 >= -10.5
+            and gain1 >= 10.0
+            and nc_gain >= 10.0
+            and margin >= 3.0
+        ):
+            cur_lm_6 = self.typo_engine.char_lm.mean_log_prob(typed)
+            if cur_lm_6 <= -2.70 and (self.typo_engine.char_lm.mean_log_prob(w1) - cur_lm_6) >= 1.0:
+                return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+
+        # Guard against multi-edit (dl_ops >= 3) over-corrections on short/natural-sounding OOV
+        # tokens (e.g. 'metnast' -> 'meant' or obscure 7+ char dict words).
+        if al1.dl_ops >= 3:
+            if (
+                len(typed) < 8
+                or len(w1) < 6
+                or (al1.cost > 1.70 and len(typed) < 9)
+                or gain1 < 8.0
+            ):
+                return None
+            cur_lm_3 = self.typo_engine.char_lm.mean_log_prob(typed)
+            dlm_3 = self.typo_engine.char_lm.mean_log_prob(w1) - cur_lm_3
+            if dlm_3 < 0.80:
+                return None
+            if cur_lm_3 > -2.85 and not (len(typed) >= 9 and dlm_3 >= 1.20 and gain1 >= 15.0):
+                return None
 
         max_cost = 0.95 if len(typed) <= 6 else (1.85 if len(typed) <= 9 else 2.25)
         min_lp = -18.0 if len(typed) <= 9 else -21.5
@@ -833,113 +905,187 @@ class ContextTypoResolver:
                 ):
                     cheap_strong_swap.append((cw, zc, al, False))
         cheap = (cheap_std + cheap_strong_swap)[:5]
-        if not cheap:
-            return None
+        if cheap:
+            cand_words = [typed] + [cw for cw, _, _, _ in cheap]
+            lps_both = self.ctx_lm.score_candidates(prev_words, cand_words, (next_word,))
+            lp_w_both = lps_both[0]
+            scored = []
+            for (cw, zc, al, is_std), lp_c_both in zip(cheap, lps_both[1:]):
+                scored.append((lp_c_both - 2.0 * al.cost, lp_c_both, lp_c_both - lp_w_both, cw, zc, al, is_std))
+            scored.sort(key=lambda x: x[0], reverse=True)
 
-        cand_words = [typed] + [cw for cw, _, _, _ in cheap]
-        lps_both = self.ctx_lm.score_candidates(prev_words, cand_words, (next_word,))
-        lp_w_both = lps_both[0]
-        scored = []
-        for (cw, zc, al, is_std), lp_c_both in zip(cheap, lps_both[1:]):
-            scored.append((lp_c_both - 2.0 * al.cost, lp_c_both, lp_c_both - lp_w_both, cw, zc, al, is_std))
-        scored.sort(key=lambda x: x[0], reverse=True)
+            best_s, best_lp, best_gain, best_w, best_z, best_al, best_is_std = scored[0]
+            best_cost = best_al.cost
+            sec_s = scored[1][0] if len(scored) > 1 else -99.0
+            margin = best_s - sec_s
+            min_lp = -9.2 if self.layout == "il" else -9.8
 
-        best_s, best_lp, best_gain, best_w, best_z, best_al, best_is_std = scored[0]
-        best_cost = best_al.cost
-        sec_s = scored[1][0] if len(scored) > 1 else -99.0
-        margin = best_s - sec_s
-        min_lp = -9.2 if self.layout == "il" else -9.8
+            # Verify BOTH left-context and right-context independently favor `best_w` over `typed`
+            lps_left = self.ctx_lm.score_candidates(prev_words, (typed, best_w), ())
+            lp_left_best = lps_left[1]
+            left_gain = lp_left_best - lps_left[0]
+            right_gain = (best_lp - lp_left_best) - (lp_w_both - lps_left[0])
 
-        # Verify BOTH left-context and right-context independently favor `best_w` over `typed`
-        lps_left = self.ctx_lm.score_candidates(prev_words, (typed, best_w), ())
-        lp_left_best = lps_left[1]
-        left_gain = lp_left_best - lps_left[0]
-        right_gain = (best_lp - lp_left_best) - (lp_w_both - lps_left[0])
+            # Standard real-word trigram gate (requires high joint log-prob lp_both >= min_lp)
+            ok_real = (
+                best_is_std
+                and best_al.dl_ops == 1
+                and best_gain >= 10.2
+                and best_lp >= min_lp
+                and margin >= 2.5
+                and left_gain >= 5.5
+                and right_gain >= 1.5
+            )
+            # Web-noise trigram gate (0 < zw <= 2.0, e.g. 'אמרתי לך שלתא תהיה' -> 'שלא תהיה',
+            # 'shortcuts vene if' -> 'even if'): gate on candidate's own left log-prob so content
+            # next_words ('תהיה') are not penalized by their unigram entropy, with stricter gains.
+            # Exhaustively verified 0/5,000 held-out EN sentences and 0/5,000 held-out HE sentences.
+            ok_webnoise = (
+                best_is_std
+                and zw <= 2.0
+                and (best_z - zw) >= 3.0
+                and best_gain >= 11.5
+                and margin >= 4.0
+                and lp_left_best >= -8.0
+                and left_gain >= 7.0
+                and right_gain >= 2.0
+            )
+            # Ultra-high-confidence 4-6 char single adjacent-swap trigram gate for common words
+            # (zc >= 5.0, zc - zw >= 1.5, e.g. 'are you abel to' -> 'able', 'in the untied states'
+            # -> 'united', 'can you hera what' -> 'hear'): requires overwhelming independent left
+            # AND right context confirmation. Exhaustively verified: 0 FPs across 50.3M EN+HE
+            # trigrams (24.9M EN + 25.5M HE), 5,000 EN + 5,000 HE held-out sentences, 109
+            # object-control/name frames, and 2,748 PATH/stdlib/include identifiers.
+            ok_strong_swap = (
+                not best_is_std
+                and len(typed) >= 4
+                and best_al.dl_ops == 1
+                and (best_al.swap_xhand + best_al.swap_shand) == 1
+                and best_lp >= -8.5
+                and best_gain >= 18.0
+                and margin >= 4.0
+                and left_gain >= 8.0
+                and right_gain >= 8.0
+            )
+            ok_webnoise_echo = (
+                not best_is_std
+                and self.layout == "us"
+                and zw <= 1.8
+                and best_z >= 6.0
+                and (best_z - zw) >= 4.2
+                and best_al.dl_ops == 1
+                and best_al.ins_echo == 1
+                and best_gain >= 14.0
+                and margin >= 4.0
+                and lp_left_best >= -4.5
+                and left_gain >= 9.0
+                and right_gain >= 2.5
+            )
+            # Un-English 4-6 char single adjacent-swap gate (e.g. lowercase acronym 'lsat' with
+            # illegal 'ls-' onset, cur_lm <= -3.20 -> 'last' before time/duration phrases like
+            # 'in the lsat 48', 'we met lsat night', 'the lsat time'): requires strong orthographic
+            # jump plus independent left & right ContextGRU-LM confirmation so real exam mentions
+            # ('taking the lsat exam', 'my lsat score', 'his lsat prep', 'scored lsat 170') stay untouched.
+            ok_uneng_swap = False
+            if (
+                best_is_std
+                and self.layout == "us"
+                and 4 <= len(typed) <= 6
+                and 0.0 < zw <= 2.8
+                and best_z >= 5.5
+                and (best_z - zw) >= 3.0
+                and best_al.dl_ops == 1
+                and (best_al.swap_xhand + best_al.swap_shand) == 1
+                and lp_left_best >= -8.5
+                and left_gain >= 7.5
+                and right_gain >= 3.0
+                and best_gain >= 11.0
+                and margin >= 3.0
+            ):
+                cur_lm_usw = self.typo_engine.char_lm.mean_log_prob(typed)
+                if cur_lm_usw <= -3.20 and (
+                    self.typo_engine.char_lm.mean_log_prob(best_w) - cur_lm_usw
+                ) >= 1.0:
+                    ok_uneng_swap = True
+            if ok_real or ok_webnoise or ok_strong_swap or ok_webnoise_echo or ok_uneng_swap:
+                return ContextSuggestion(best_w, best_z, best_lp, best_gain, margin, best_cost, "trigram")
 
-        # Standard real-word trigram gate (requires high joint log-prob lp_both >= min_lp)
-        ok_real = (
-            best_is_std
-            and best_al.dl_ops == 1
-            and best_gain >= 10.2
-            and best_lp >= min_lp
-            and margin >= 2.5
-            and left_gain >= 5.5
-            and right_gain >= 1.5
-        )
-        # Web-noise trigram gate (0 < zw <= 2.0, e.g. 'אמרתי לך שלתא תהיה' -> 'שלא תהיה',
-        # 'shortcuts vene if' -> 'even if'): gate on candidate's own left log-prob so content
-        # next_words ('תהיה') are not penalized by their unigram entropy, with stricter gains.
-        # Exhaustively verified 0/5,000 held-out EN sentences and 0/5,000 held-out HE sentences.
-        ok_webnoise = (
-            best_is_std
-            and zw <= 2.0
-            and (best_z - zw) >= 3.0
-            and best_gain >= 11.5
-            and margin >= 4.0
-            and lp_left_best >= -8.0
-            and left_gain >= 7.0
-            and right_gain >= 2.0
-        )
-        # Ultra-high-confidence 4-6 char single adjacent-swap trigram gate for common words
-        # (zc >= 5.0, zc - zw >= 1.5, e.g. 'are you abel to' -> 'able', 'in the untied states'
-        # -> 'united', 'can you hera what' -> 'hear'): requires overwhelming independent left
-        # AND right context confirmation. Exhaustively verified: 0 FPs across 50.3M EN+HE
-        # trigrams (24.9M EN + 25.5M HE), 5,000 EN + 5,000 HE held-out sentences, 109
-        # object-control/name frames, and 2,748 PATH/stdlib/include identifiers.
-        ok_strong_swap = (
-            not best_is_std
-            and len(typed) >= 4
-            and best_al.dl_ops == 1
-            and (best_al.swap_xhand + best_al.swap_shand) == 1
-            and best_lp >= -8.5
-            and best_gain >= 18.0
-            and margin >= 4.0
-            and left_gain >= 8.0
-            and right_gain >= 8.0
-        )
-        ok_webnoise_echo = (
-            not best_is_std
-            and self.layout == "us"
-            and zw <= 1.8
-            and best_z >= 6.0
-            and (best_z - zw) >= 4.2
-            and best_al.dl_ops == 1
-            and best_al.ins_echo == 1
-            and best_gain >= 14.0
-            and margin >= 4.0
-            and lp_left_best >= -4.5
-            and left_gain >= 9.0
-            and right_gain >= 2.5
-        )
-        # Un-English 4-6 char single adjacent-swap gate (e.g. lowercase acronym 'lsat' with
-        # illegal 'ls-' onset, cur_lm <= -3.20 -> 'last' before time/duration phrases like
-        # 'in the lsat 48', 'we met lsat night', 'the lsat time'): requires strong orthographic
-        # jump plus independent left & right ContextGRU-LM confirmation so real exam mentions
-        # ('taking the lsat exam', 'my lsat score', 'his lsat prep', 'scored lsat 170') stay untouched.
-        ok_uneng_swap = False
-        if (
-            best_is_std
-            and self.layout == "us"
-            and 4 <= len(typed) <= 6
-            and 0.0 < zw <= 2.8
-            and best_z >= 5.5
-            and (best_z - zw) >= 3.0
-            and best_al.dl_ops == 1
-            and (best_al.swap_xhand + best_al.swap_shand) == 1
-            and lp_left_best >= -8.5
-            and left_gain >= 7.5
-            and right_gain >= 3.0
-            and best_gain >= 11.0
-            and margin >= 3.0
-        ):
-            cur_lm_usw = self.typo_engine.char_lm.mean_log_prob(typed)
-            if cur_lm_usw <= -3.20 and (
-                self.typo_engine.char_lm.mean_log_prob(best_w) - cur_lm_usw
-            ) >= 1.0:
-                ok_uneng_swap = True
-        if not (ok_real or ok_webnoise or ok_strong_swap or ok_webnoise_echo or ok_uneng_swap):
-            return None
-        return ContextSuggestion(best_w, best_z, best_lp, best_gain, margin, best_cost, "trigram")
+        # Fallback for English pure doubled-letter repeats ('explain how iss it' -> 'is')
+        # and single adjacent-key substitutions ('what sas the' -> 'was'), scored against all
+        # DL<=1 rivals (top_k=24) with strict joint/left/right context gates.
+        if self.layout == "us":
+            cands24 = self.typo_engine.index.retrieve(typed, top_k=24)
+            dbl_targets: Dict[str, Tuple[float, float]] = {}
+            sub_targets: Dict[str, Tuple[float, float]] = {}
+            rivals: Set[str] = set()
+            for cw, zc in cands24:
+                if cw == typed or zc < 3.5:
+                    continue
+                al = keyboard_align(typed, cw, "us")
+                if al.dl_ops <= 1:
+                    rivals.add(cw)
+                    if (
+                        len(prev_words) >= 2
+                        and al.dl_ops == 1
+                        and len(typed) == 3
+                        and typed not in ("soo", "noo")
+                        and len(typed) == len(cw) + 1
+                        and zc >= 5.5
+                        and (zc - zw) >= 2.0
+                        and any(
+                            typed[i] == typed[i + 1] and typed[:i] + typed[i + 1 :] == cw
+                            for i in range(len(typed) - 1)
+                        )
+                    ):
+                        dbl_targets[cw] = (zc, al.cost)
+                    elif (
+                        zw <= 4.2
+                        and len(cw) == len(typed)
+                        and zc >= 6.0
+                        and (zc - zw) >= 2.2
+                        and al.dl_ops == 1
+                        and al.sub_adj == 1
+                    ):
+                        sub_targets[cw] = (zc, al.cost)
+            if dbl_targets or sub_targets:
+                rivals.update(dbl_targets.keys())
+                rivals.update(sub_targets.keys())
+                cand_list = sorted(rivals)
+                lps_both = self.ctx_lm.score_candidates(prev_words, [typed] + cand_list, (next_word,))
+                lp_typed_both = lps_both[0]
+                ranked_fb = sorted(zip(lps_both[1:], cand_list), reverse=True)
+                best_lp, best_w = ranked_fb[0]
+                sec_lp = ranked_fb[1][0] if len(ranked_fb) > 1 else -99.0
+                margin = best_lp - sec_lp
+                best_gain = best_lp - lp_typed_both
+                if best_w in dbl_targets or best_w in sub_targets:
+                    lps_left = self.ctx_lm.score_candidates(prev_words, (typed, best_w), ())
+                    lp_left_best = lps_left[1]
+                    left_gain = lp_left_best - lps_left[0]
+                    right_gain = (best_lp - lp_left_best) - (lp_typed_both - lps_left[0])
+                    if best_w in dbl_targets:
+                        zc, cost = dbl_targets[best_w]
+                        if (
+                            best_lp >= -8.5
+                            and lp_left_best >= -5.2
+                            and best_gain >= 15.5
+                            and left_gain >= 5.0
+                            and right_gain >= 8.5
+                            and margin >= 3.5
+                        ):
+                            return ContextSuggestion(best_w, zc, best_lp, best_gain, margin, cost, "trigram")
+                    else:
+                        zc, cost = sub_targets[best_w]
+                        if (
+                            best_lp >= -8.8
+                            and lp_left_best >= -4.8
+                            and best_gain >= 12.5
+                            and left_gain >= 7.5
+                            and right_gain >= 2.5
+                            and margin >= 3.5
+                        ):
+                            return ContextSuggestion(best_w, zc, best_lp, best_gain, margin, cost, "trigram")
+        return None
 
     def resolve_double_letter_omit_with_right_context(
         self,

@@ -134,6 +134,17 @@ def is_valid_morph_form(
             ls = len(suf)
             if n - ls >= 4 and word.endswith(suf):
                 stem = word[:-ls]
+                if (
+                    suf == "ing"
+                    and n >= 7
+                    and stem.endswith("e")
+                    and len(stem) >= 4
+                    and stem[-2] not in "aeiouy"
+                    and word_to_zipf.get(word, 0.0) == 0.0
+                    and word_to_zipf.get(stem, 0.0) >= 3.5
+                    and word_to_zipf.get(stem[:-1] + "ing", 0.0) >= 3.8
+                ):
+                    continue
                 if word_to_zipf.get(stem, 0.0) >= 2.6 or word_to_zipf.get(stem + "e", 0.0) >= 2.8:
                     return True
         for ts in _EN_TECH_SUFFIXES:

@@ -1002,6 +1002,96 @@ class TestMLModels(unittest.TestCase):
             with self.subTest(neg_1x1=(prev_words, c1, c2, nxt)):
                 self.assertIsNone(us_ctx.resolve_split_1x1_trigram(prev_words, c1, c2, nxt))
 
+    def test_ml_reports_126_to_160_and_zero_fp_guards(self) -> None:
+        """Regression & zero-FP tests for SkipBigramIndex rot3 recall, resolve_oov guards
+        ('metnast', 'neough', 'exprince', 'tlaing', 'campagin'), and resolve_trigram
+        ('iss' -> 'is', 'sas' -> 'was', plus Hebrew/English protections)."""
+        us_eng = self.det._typo_engines["us"]
+        us_ctx = self.det._ctx_resolvers["us"]
+        il_ctx = self.det._ctx_resolvers["il"]
+
+        # SkipBigramIndex exact rot3 recall ('stipre' includes 'stripe')
+        hits_stipre = [w for w, _ in us_eng.index.retrieve("stipre", top_k=14)]
+        self.assertIn("stripe", hits_stipre)
+
+        # resolve_oov positive fixes (#138, #145, #152, #159 + preserved dl_ops >= 3)
+        for prev_w, typed_w, exp_w in [
+            (("it", "was", "fast"), "neough", "enough"),
+            (("ptal", "on", "this", "excruciating"), "exprince", "experience"),
+            (("good", "continuation", "after"), "tlaing", "talking"),
+            (("should", "have", "a", "twitter"), "campagin", "campaign"),
+            (("in", "the"), "enviornment", "environment"),
+            (("at", "a"), "restuarant", "restaurant"),
+            (("something",), "diffrertn", "different"),
+            (("i",), "thiguoght", "thought"),
+            (("your",), "priavaacyt", "privacy"),
+        ]:
+            with self.subTest(oov_pos=(prev_w, typed_w)):
+                sug = us_ctx.resolve_oov(prev_w, typed_w)
+                self.assertIsNotNone(sug, f"Expected resolve_oov fix for {typed_w!r}")
+                assert sug is not None
+                self.assertEqual(sug.target, exp_w)
+
+        # resolve_oov negative safety (#146 'metnast', OOV dict words, spurious splits, rare/UK)
+        for prev_w, safe_w in [
+            (("whatsapp", "groups", "using"), "metnast"),
+            (("the",), "hurrays"),
+            (("the",), "mousiest"),
+            (("the",), "reediest"),
+            (("the",), "tsarinas"),
+            (("my",), "exboyfriend"),
+            (("my",), "exwife"),
+            (("yes",), "ofcourse"),
+            (("put", "it"), "inthis"),
+            (("had",), "tobe"),
+            (("a",), "wrier"),
+            (("les",), "offres"),
+            (("to",), "strategise"),
+        ]:
+            with self.subTest(oov_neg=(prev_w, safe_w)):
+                self.assertIsNone(
+                    us_ctx.resolve_oov(prev_w, safe_w),
+                    f"False positive resolve_oov on {prev_w} + {safe_w!r}",
+                )
+
+        # resolve_trigram EN positive (#141 'iss' -> 'is', #136 'sas' -> 'was') + safety
+        for prev_w, w_cur, nxt_w, exp_tri in [
+            (("explain", "how"), "iss", "it", "is"),
+            (("gemi", "explain", "how"), "iss", "it", "is"),
+            (("i", "think", "it"), "iss", "a", "is"),
+            (("i", "am"), "inn", "the", "in"),
+            (("elaborate", "a", "bit", "what"), "sas", "the", "was"),
+        ]:
+            with self.subTest(tri_pos=(prev_w, w_cur, nxt_w)):
+                sug = us_ctx.resolve_trigram(prev_w, w_cur, nxt_w)
+                self.assertIsNotNone(sug, f"Expected trigram fix for {prev_w} {w_cur!r} {nxt_w!r}")
+                assert sug is not None
+                self.assertEqual(sug.target, exp_tri)
+
+        for prev_w, w_cur, nxt_w in [
+            (("this",), "iss", "claim"),
+            (("this",), "iss", "so"),
+            (("with", "this"), "iss", "so"),
+            (("check", "the"), "iss", "claim"),
+            (("jwt",), "iss", "claim"),
+            (("on", "the"), "iss", "right"),
+            (("at", "the"), "inn", "tonight"),
+            (("saw", "a"), "bee", "in"),
+            (("had", "a"), "wee", "bit"),
+            (("it", "is"), "soo", "good"),
+            (("the",), "sas", "software"),
+            (("a", "web"), "cam", "is"),
+            (("the", "cat"), "sat", "down"),
+        ]:
+            with self.subTest(tri_neg=(prev_w, w_cur, nxt_w)):
+                self.assertIsNone(
+                    us_ctx.resolve_trigram(prev_w, w_cur, nxt_w),
+                    f"False positive resolve_trigram on {prev_w} {w_cur!r} {nxt_w!r}",
+                )
+
+        # #135: ambiguous Hebrew 'לכ' ('כל' vs 'לך') stays untouched
+        self.assertIsNone(il_ctx.resolve_trigram(("אז", "מה", "את", "עושה"), "לכ", "היום"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -532,6 +532,18 @@ class SkipBigramIndex:
                     if c in w2z:
                         exact_dl1.add(c)
 
+        exact_rot3: Set[str] = set()
+        if 4 <= n <= 10:
+            w2z = self.word_to_zipf
+            for i in range(n - 2):
+                a_r, b_r, c_r = typed[i], typed[i + 1], typed[i + 2]
+                for cand in (
+                    typed[:i] + b_r + c_r + a_r + typed[i + 3 :],
+                    typed[:i] + c_r + a_r + b_r + typed[i + 3 :],
+                ):
+                    if cand != typed and cand in w2z and cand not in exact_dl1:
+                        exact_rot3.add(cand)
+
         min_hits = 2 if n <= 5 else (3 if n <= 8 else 4)
         hit_idxs = np.flatnonzero(counts >= min_hits)
         words = self.words
@@ -547,6 +559,17 @@ class SkipBigramIndex:
         dl1_cap = max(top_k - 6, (top_k * 3) // 4) if top_k >= 8 else top_k
         out: List[Tuple[str, float]] = [(c, z) for z, c in dl1_ranked[:dl1_cap]]
         seen: Set[str] = {c for c, _ in out}
+
+        if exact_rot3:
+            rot3_ranked = sorted(
+                ((self.word_to_zipf[c], c) for c in exact_rot3 if c not in seen),
+                reverse=True,
+            )
+            for z, c in rot3_ranked[:4]:
+                if len(out) >= top_k:
+                    break
+                out.append((c, z))
+                seen.add(c)
 
         sb_scored: List[Tuple[float, str, float]] = []
         if len(hit_idxs) > 0:
