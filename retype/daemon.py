@@ -3228,6 +3228,24 @@ class RetypeDaemon:
             "ENABLED" if self.config.auto_report_on_edit else "DISABLED",
         )
 
+    def set_report_toast(self, enabled: bool) -> None:
+        self.config.report_toast = bool(enabled)
+        if self._owns_vkbd:
+            self.config.save()
+        log.info(
+            "Manual report toast %s",
+            "ENABLED" if self.config.report_toast else "DISABLED",
+        )
+
+    def set_auto_report_toast(self, enabled: bool) -> None:
+        self.config.auto_report_toast = bool(enabled)
+        if self._owns_vkbd:
+            self.config.save()
+        log.info(
+            "Auto-report toast %s",
+            "ENABLED" if self.config.auto_report_toast else "DISABLED",
+        )
+
     def _reset_auto_report_state(self) -> None:
         self._edit_report_armed_at = 0.0
         self._edit_report_edited_at = 0.0
@@ -3420,12 +3438,25 @@ class RetypeDaemon:
         if prep.pii_reasons:
             saved["pii_reasons"] = list(prep.pii_reasons)
 
-        if prep.status == "blocked_pii":
-            self._notify(f"Saved issue #{saved['id']} locally (upload skipped: private info detected)")
-        elif prep.status == "disabled":
-            self._notify(f"Saved issue #{saved['id']} locally ({n_dec} dec, {n_ev} ev)")
-        else:
-            self._notify(f"Saved issue #{saved['id']} ({n_dec} dec, {n_ev} ev): {saved['summary']}")
+        is_auto = source.startswith("Auto")
+        show_toast = self.config.auto_report_toast if is_auto else self.config.report_toast
+        if show_toast:
+            tag = " (auto)" if is_auto else ""
+            if prep.status == "blocked_pii":
+                self._notify(
+                    f"Saved issue #{saved['id']}{tag} locally (upload skipped: private info detected)",
+                    timeout_ms=2500,
+                )
+            elif prep.status == "disabled":
+                self._notify(
+                    f"Saved issue #{saved['id']}{tag} locally ({n_dec} dec, {n_ev} ev)",
+                    timeout_ms=2500,
+                )
+            else:
+                self._notify(
+                    f"Saved issue #{saved['id']}{tag} ({n_dec} dec, {n_ev} ev): {saved['summary']}",
+                    timeout_ms=2500,
+                )
         return saved
 
     def _on_report_upload_done(self, result: ReportUploadResult) -> None:
@@ -4187,6 +4218,16 @@ class RetypeDaemon:
                 self.set_auto_report_on_edit(True)
             elif arg in ("off", "0", "false"):
                 self.set_auto_report_on_edit(False)
+        elif cmd == "report_toast":
+            if arg in ("on", "1", "true"):
+                self.set_report_toast(True)
+            elif arg in ("off", "0", "false"):
+                self.set_report_toast(False)
+        elif cmd == "auto_toast":
+            if arg in ("on", "1", "true"):
+                self.set_auto_report_toast(True)
+            elif arg in ("off", "0", "false"):
+                self.set_auto_report_toast(False)
         elif cmd == "report":
             captured_report = self.capture_issue_report(source="ipc", note=arg)
         elif cmd == "quit":
@@ -4206,6 +4247,8 @@ class RetypeDaemon:
             "toggle_hotkey": self.config.toggle_hotkey,
             "report_hotkey": self.config.report_hotkey,
             "auto_report_on_edit": self.config.auto_report_on_edit,
+            "report_toast": self.config.report_toast,
+            "auto_report_toast": self.config.auto_report_toast,
             "reporting_enabled": self.config.reporting_enabled,
             "pid": os.getpid(),
             "uptime_s": int(time.time() - self._started_at),

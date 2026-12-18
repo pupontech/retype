@@ -418,6 +418,21 @@ class ContextTypoResolver:
         margin = nc1 - top2_nc
         nc_gain = nc1 - lp_typ
 
+        # Protect lowercase missed-space merges of 'i' + attested English word (e.g. 'iconclude'
+        # = 'i' + 'conclude') from multi-edit neural rewrites into a different word ('include').
+        if (
+            self.layout == "us"
+            and cur_z == 0.0
+            and al1.dl_ops >= 2
+            and len(typed) >= 6
+            and typed[0] == "i"
+            and typed.isascii()
+            and typed.isalpha()
+            and typed.islower()
+            and wordfreq.zipf_frequency(typed[1:], "en") >= 3.5
+        ):
+            return None
+
         # If an English word has a spurious low-frequency missing-space split (3.3 <= split_z < 4.6,
         # e.g. 'finshed' = 'fin'+'shed', 'weent' = 'we'+'ent', 'singlee' = 'sing'+'lee'), only
         # allow a single omission or doubled-letter repeat that overwhelmingly beats the split in context.

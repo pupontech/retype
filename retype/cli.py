@@ -126,13 +126,15 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     report_hk = toggle_hotkey_label(str(resp.get("report_hotkey", "double_rctrl")))
     reporting = "ON" if resp.get("reporting_enabled", True) else "OFF (local-only)"
     auto_report = "ON (arrow-key edits)" if resp.get("auto_report_on_edit", False) else "OFF"
+    report_toast = "ON" if resp.get("report_toast", True) else "OFF"
+    auto_toast = "ON" if resp.get("auto_report_toast", True) else "OFF"
     saved_reports = len(load_reports())
     print(f"Status:       {state} (pid {resp['pid']}, uptime {resp['uptime_s']}s)")
     print(f"Layout:       {resp['current_layout']} (sources: {', '.join(resp['gnome_sources'])})")
     print(f"Switch key:   {resp['switch_method']}")
     print(f"Toggle key:   {hotkey}")
-    print(f"Report key:   {report_hk}")
-    print(f"Auto-report:  {auto_report}")
+    print(f"Report key:   {report_hk} (toast: {report_toast})")
+    print(f"Auto-report:  {auto_report} (toast: {auto_toast})")
     print(f"Reporting:    {reporting}")
     print(f"Typo fixes:   {typos}")
     print(f"Model:        {resp.get('model', 'unknown')}")
@@ -208,6 +210,21 @@ def _cmd_reporting(args: argparse.Namespace) -> int:
     cfg.save()
     _send_ipc(f"reporting {args.state}")
     print(f"Explicit hotkey report upload: {'ON' if enabled else 'OFF (local-only)'}")
+    return 0
+
+
+def _cmd_bool_setting(
+    args: argparse.Namespace,
+    attr: str,
+    ipc_cmd: str,
+    label: str,
+) -> int:
+    enabled = args.state == "on"
+    cfg = Config.load()
+    setattr(cfg, attr, enabled)
+    cfg.save()
+    _send_ipc(f"{ipc_cmd} {args.state}")
+    print(f"{label}: {'ON' if enabled else 'OFF'}")
     return 0
 
 
@@ -561,6 +578,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     p_rping.add_argument("state", choices=["on", "off"], help="Turn explicit report uploads on or off (local-only)")
 
+    p_arep = sub.add_parser(
+        "auto-report",
+        help="Opt in or out of automatic report capture on arrow-key + Backspace/Delete edits",
+    )
+    p_arep.add_argument("state", choices=["on", "off"], help="Turn auto-report on or off")
+
+    p_rt = sub.add_parser("report-toast", help="Enable or disable toast notifications for manual report hotkey")
+    p_rt.add_argument("state", choices=["on", "off"], help="Turn manual report toast on or off")
+
+    p_at = sub.add_parser("auto-toast", help="Enable or disable toast notifications for automatic arrow-key reports")
+    p_at.add_argument("state", choices=["on", "off"], help="Turn auto-report toast on or off")
+
     p_rep = sub.add_parser("report", help="Capture the last ~20s flight recorder as a local issue report")
     p_rep.add_argument("note", nargs="*", help="Optional note describing the issue")
 
@@ -610,6 +639,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_report_hotkey(args)
     if cmd == "reporting":
         return _cmd_reporting(args)
+    if cmd == "auto-report":
+        return _cmd_bool_setting(args, "auto_report_on_edit", "auto_report", "Auto-report on arrow-key edits")
+    if cmd == "report-toast":
+        return _cmd_bool_setting(args, "report_toast", "report_toast", "Manual report toast")
+    if cmd == "auto-toast":
+        return _cmd_bool_setting(args, "auto_report_toast", "auto_toast", "Auto-report toast")
     if cmd == "report":
         return _cmd_report(args)
     if cmd == "reports":

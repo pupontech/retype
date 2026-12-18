@@ -1199,6 +1199,8 @@ class TestMLModels(unittest.TestCase):
             (("some", "scene", "not"), "mercenaires"),
             (("it", "is", "not"), "adversaires"),
             (("we", "do", "not"), "dignitaires"),
+            (("tldr", "can"), "iconclude"),
+            (("when", "we"), "iconclude"),
         ):
             with self.subTest(len11_dl3_neg=(prev_safe_l, tok_safe_l)):
                 self.assertIsNone(us_ctx.resolve_oov(prev_safe_l, tok_safe_l))

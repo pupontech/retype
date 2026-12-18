@@ -131,6 +131,10 @@ class Config:
     report_hotkey: str = "double_rctrl"
     # Opt-in: automatically capture a report when arrow keys + Backspace/Delete are used to fix typed text
     auto_report_on_edit: bool = False
+    # Show a desktop toast notification when a manual report hotkey saves a report
+    report_toast: bool = True
+    # Show a desktop toast notification when an automatic arrow-key edit saves a report
+    auto_report_toast: bool = True
     # Upload sanitized, PII-verified sentence snippet ONLY when the user explicitly hits the report hotkey
     reporting_enabled: bool = True
     # Optional custom report submission endpoint (empty = RETYPE_REPORT_URL env var or default endpoint)
@@ -168,6 +172,8 @@ class Config:
         if cfg.report_hotkey not in VALID_TOGGLE_HOTKEYS:
             cfg.report_hotkey = "double_rctrl"
         cfg.auto_report_on_edit = bool(cfg.auto_report_on_edit)
+        cfg.report_toast = bool(cfg.report_toast)
+        cfg.auto_report_toast = bool(cfg.auto_report_toast)
         cfg.reporting_enabled = bool(cfg.reporting_enabled)
         cfg.report_endpoint = str(cfg.report_endpoint or "").strip()
         if not cfg.manual_hotkey_enabled and "toggle_hotkey" not in data:
@@ -187,6 +193,8 @@ class Config:
             "toggle_hotkey": self.toggle_hotkey,
             "report_hotkey": self.report_hotkey,
             "auto_report_on_edit": bool(self.auto_report_on_edit),
+            "report_toast": bool(self.report_toast),
+            "auto_report_toast": bool(self.auto_report_toast),
             "reporting_enabled": bool(self.reporting_enabled),
             "report_endpoint": str(self.report_endpoint or "").strip(),
             "manual_hotkey_enabled": self.toggle_hotkey != "none",

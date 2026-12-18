@@ -510,7 +510,7 @@ class TestIssueReporting(unittest.TestCase):
             self.assertEqual(saved[0]["source"], "Auto (arrow-key edit)")
             self.assertEqual(len(uploads), 1)
             self.assertEqual(len(notifications), 1)
-            self.assertIn("Saved issue #1", notifications[0])
+            self.assertIn("Saved issue #1 (auto)", notifications[0])
 
             # 6) Cooldown blocks a second auto-report within 15s
             ts += 2.0
@@ -540,6 +540,24 @@ class TestIssueReporting(unittest.TestCase):
             self.assertEqual(len(saved), 2)
             self.assertEqual(len(uploads), 1)  # blocked by local PII check!
             self.assertIn("private info detected", notifications[-1])
+
+            # 8) Independent toast settings for manual vs auto reports
+            n_before = len(notifications)
+            daemon.set_report_toast(False)
+            daemon.capture_issue_report(source="Double-tap Right Ctrl")
+            self.assertEqual(len(notifications), n_before)
+            daemon.set_report_toast(True)
+            daemon.capture_issue_report(source="Double-tap Right Ctrl")
+            self.assertEqual(len(notifications), n_before + 1)
+            self.assertNotIn("(auto)", notifications[-1])
+
+            daemon.set_auto_report_toast(False)
+            daemon.capture_issue_report(source="Auto (arrow-key edit)")
+            self.assertEqual(len(notifications), n_before + 1)
+            daemon.set_auto_report_toast(True)
+            daemon.capture_issue_report(source="Auto (arrow-key edit)")
+            self.assertEqual(len(notifications), n_before + 2)
+            self.assertIn("(auto)", notifications[-1])
 
 
 if __name__ == "__main__":
