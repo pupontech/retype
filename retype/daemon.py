@@ -347,10 +347,11 @@ class RetypeDaemon:
         self._usage_unsaved_delta = 0
         self._started_at = time.time()
         self._notify_lock = threading.Lock()
-        self._pending_notify_msg: Optional[Tuple[str, int]] = None
+        self._pending_notify_msg: Optional[Tuple[str, int, bool]] = None
         self._notify_worker_running = False
         self._notify_id = 0
         self._notify_bus = None
+        self._notify_close_timer: Optional[threading.Timer] = None
 
     @property
     def _passthrough(self) -> bool:
@@ -3046,11 +3047,11 @@ class RetypeDaemon:
         else:
             self._reset_space_tracking()
 
-    def _notify(self, message: str, *, timeout_ms: int = 1500) -> None:
+    def _notify(self, message: str, *, timeout_ms: int = 1500, force_show: bool = False) -> None:
         if not self._owns_vkbd:
             return
         with self._notify_lock:
-            self._pending_notify_msg = (message, int(timeout_ms))
+            self._pending_notify_msg = (message, int(timeout_ms), bool(force_show))
             if self._notify_worker_running:
                 return
             self._notify_worker_running = True
@@ -3068,13 +3069,53 @@ class RetypeDaemon:
                 if item is None:
                     self._notify_worker_running = False
                     return
-            msg, timeout_ms = item
+            msg, timeout_ms, force_show = item
             try:
-                self._send_notification(msg, timeout_ms=timeout_ms)
+                self._send_notification(msg, timeout_ms=timeout_ms, force_show=force_show)
             except Exception as exc:
                 log.warning("Desktop notification failed: %s", exc)
 
-    def _send_linux_dbus_notification(self, message: str, *, timeout_ms: int = 1500) -> bool:
+    def _schedule_linux_dbus_close(self, notif_id: int, timeout_ms: int) -> None:
+        with self._notify_lock:
+            if self._notify_close_timer is not None:
+                self._notify_close_timer.cancel()
+                self._notify_close_timer = None
+
+        def _close() -> None:
+            try:
+                from gi.repository import GLib, Gio
+
+                bus = self._notify_bus
+                if bus is None:
+                    return
+                bus.call_sync(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "CloseNotification",
+                    GLib.Variant("(u)", (int(notif_id),)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+            except Exception:
+                pass
+            finally:
+                with self._notify_lock:
+                    if self._notify_id == notif_id:
+                        self._notify_id = 0
+                    self._notify_close_timer = None
+
+        timer = threading.Timer(max(0.5, timeout_ms / 1000.0), _close)
+        timer.daemon = True
+        with self._notify_lock:
+            self._notify_close_timer = timer
+        timer.start()
+
+    def _send_linux_dbus_notification(
+        self, message: str, *, timeout_ms: int = 1500, force_show: bool = False
+    ) -> bool:
         """Send a transient, in-place-replacing Freedesktop D-Bus notification on Linux
         so GNOME Shell / KDE / etc. never accumulate stale toggle banners in the tray."""
         if not sys.platform.startswith("linux"):
@@ -3094,6 +3135,8 @@ class RetypeDaemon:
                 "transient": GLib.Variant("b", True),
                 "x-canonical-private-synchronous": GLib.Variant("s", "retype"),
             }
+            if force_show:
+                hints["urgency"] = GLib.Variant("y", 2)
             params = GLib.Variant(
                 "(susssasa{sv}i)",
                 (
@@ -3119,6 +3162,8 @@ class RetypeDaemon:
                 None,
             )
             self._notify_id = int(res.unpack()[0])
+            if force_show:
+                self._schedule_linux_dbus_close(self._notify_id, timeout_ms)
             return True
         except Exception as exc:
             log.warning("D-Bus notification failed (falling back to notify-send): %s", exc)
@@ -3126,26 +3171,35 @@ class RetypeDaemon:
             self._notify_id = 0
             return False
 
-    def _send_notification(self, message: str, *, timeout_ms: int = 1500) -> None:
-        if self._send_linux_dbus_notification(message, timeout_ms=timeout_ms):
+    def _send_notification(
+        self, message: str, *, timeout_ms: int = 1500, force_show: bool = False
+    ) -> None:
+        if self._send_linux_dbus_notification(
+            message, timeout_ms=timeout_ms, force_show=force_show
+        ):
             return
         notify_bin = shutil.which("notify-send")
         if notify_bin:
             try:
+                cmd = [
+                    notify_bin,
+                    "-a",
+                    "retype",
+                    "-t",
+                    str(int(timeout_ms)),
+                ]
+                if force_show:
+                    cmd.extend(["-u", "critical"])
+                cmd.extend([
+                    "-h",
+                    "boolean:transient:true",
+                    "-h",
+                    "string:x-canonical-private-synchronous:retype",
+                    "retype",
+                    message,
+                ])
                 subprocess.Popen(
-                    [
-                        notify_bin,
-                        "-a",
-                        "retype",
-                        "-t",
-                        str(int(timeout_ms)),
-                        "-h",
-                        "boolean:transient:true",
-                        "-h",
-                        "string:x-canonical-private-synchronous:retype",
-                        "retype",
-                        message,
-                    ],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -3446,16 +3500,19 @@ class RetypeDaemon:
                 self._notify(
                     f"Saved issue #{saved['id']}{tag} locally (upload skipped: private info detected)",
                     timeout_ms=2500,
+                    force_show=True,
                 )
             elif prep.status == "disabled":
                 self._notify(
                     f"Saved issue #{saved['id']}{tag} locally ({n_dec} dec, {n_ev} ev)",
                     timeout_ms=2500,
+                    force_show=True,
                 )
             else:
                 self._notify(
                     f"Saved issue #{saved['id']}{tag} ({n_dec} dec, {n_ev} ev): {saved['summary']}",
                     timeout_ms=2500,
+                    force_show=True,
                 )
         return saved
 
