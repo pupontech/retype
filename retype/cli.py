@@ -125,12 +125,14 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     hotkey = toggle_hotkey_label(str(resp.get("toggle_hotkey", "double_rshift")))
     report_hk = toggle_hotkey_label(str(resp.get("report_hotkey", "double_rctrl")))
     reporting = "ON" if resp.get("reporting_enabled", True) else "OFF (local-only)"
+    auto_report = "ON (arrow-key edits)" if resp.get("auto_report_on_edit", False) else "OFF"
     saved_reports = len(load_reports())
     print(f"Status:       {state} (pid {resp['pid']}, uptime {resp['uptime_s']}s)")
     print(f"Layout:       {resp['current_layout']} (sources: {', '.join(resp['gnome_sources'])})")
     print(f"Switch key:   {resp['switch_method']}")
     print(f"Toggle key:   {hotkey}")
     print(f"Report key:   {report_hk}")
+    print(f"Auto-report:  {auto_report}")
     print(f"Reporting:    {reporting}")
     print(f"Typo fixes:   {typos}")
     print(f"Model:        {resp.get('model', 'unknown')}")

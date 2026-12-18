@@ -122,6 +122,11 @@ _TYPO_SUPPRESS_TTL_S = 1800.0
 _TYPO_EDIT_RETYPE_SUPPRESS_TTL_S = 120.0
 _MAX_SUPPRESSED_TYPOS = 500
 _CURSOR_EDIT_KEYS = frozenset({KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_DELETE})
+_AUTO_REPORT_ARROW_KEYS = frozenset({KEY_LEFT, KEY_RIGHT})
+_AUTO_REPORT_TYPE_WINDOW_S = 20.0
+_AUTO_REPORT_ARROW_WINDOW_S = 10.0
+_AUTO_REPORT_EDIT_WINDOW_S = 15.0
+_AUTO_REPORT_COOLDOWN_S = 15.0
 
 
 def _typo_suppression_key(layout: str, text: str) -> Tuple[str, str]:
@@ -323,6 +328,11 @@ class RetypeDaemon:
         self._recent_typo_fixes: Deque[Tuple[str, str, float]] = deque(maxlen=15)
         self._cursor_edited_at: float = 0.0
         self._words_since_cursor_edit: int = 0
+        self._last_text_key_at: float = 0.0
+        self._edit_report_armed_at: float = 0.0
+        self._edit_report_edited_at: float = 0.0
+        self._edit_report_typed_fix: bool = False
+        self._last_auto_report_at: float = 0.0
         self._recent_switches: Deque[dict] = deque(maxlen=15)
         self._switch_count = 0
         self._report_uploader = report_uploader
@@ -3175,6 +3185,7 @@ class RetypeDaemon:
         self._clear_buffer(clear_history=True)
         self._shortcut_restore_layout = None
         self._report_hk = _DoubleTapState()
+        self._reset_auto_report_state()
         state = "Active" if self.enabled else "Paused"
         log.info("Auto-switching %s (%s)", state.upper(), source)
         self._notify(state)
@@ -3206,6 +3217,64 @@ class RetypeDaemon:
         if self._owns_vkbd:
             self.config.save()
         log.info("Report hotkey set to %s (%s)", hotkey_id, toggle_hotkey_label(hotkey_id))
+
+    def set_auto_report_on_edit(self, enabled: bool) -> None:
+        self.config.auto_report_on_edit = bool(enabled)
+        self._reset_auto_report_state()
+        if self._owns_vkbd:
+            self.config.save()
+        log.info(
+            "Auto-report on arrow-key edit %s",
+            "ENABLED" if self.config.auto_report_on_edit else "DISABLED",
+        )
+
+    def _reset_auto_report_state(self) -> None:
+        self._edit_report_armed_at = 0.0
+        self._edit_report_edited_at = 0.0
+        self._edit_report_typed_fix = False
+
+    def _arm_auto_report_on_arrow(self, now: Optional[float] = None) -> None:
+        if not (self.enabled and self.config.auto_report_on_edit):
+            return
+        ts = time.monotonic() if now is None else now
+        if self._edit_report_edited_at > 0.0 and self._edit_report_typed_fix:
+            return
+        if self._edit_report_armed_at > 0.0 and (ts - self._edit_report_armed_at) <= _AUTO_REPORT_ARROW_WINDOW_S:
+            self._edit_report_armed_at = ts
+            return
+        if (
+            self._last_text_key_at > 0.0
+            and (ts - self._last_text_key_at) <= _AUTO_REPORT_TYPE_WINDOW_S
+            and (ts - self._last_auto_report_at) >= _AUTO_REPORT_COOLDOWN_S
+        ):
+            self._edit_report_armed_at = ts
+            self._edit_report_edited_at = 0.0
+            self._edit_report_typed_fix = False
+
+    def _mark_auto_report_edit(self, now: Optional[float] = None) -> None:
+        if not (self.enabled and self.config.auto_report_on_edit):
+            return
+        ts = time.monotonic() if now is None else now
+        if self._edit_report_armed_at > 0.0 and (ts - self._edit_report_armed_at) <= _AUTO_REPORT_ARROW_WINDOW_S:
+            self._edit_report_edited_at = ts
+
+    def _maybe_capture_auto_edit_report(self, now: Optional[float] = None) -> None:
+        if not (self.enabled and self.config.auto_report_on_edit):
+            return
+        if self._edit_report_edited_at <= 0.0:
+            return
+        ts = time.monotonic() if now is None else now
+        if (ts - self._edit_report_edited_at) > _AUTO_REPORT_EDIT_WINDOW_S:
+            self._reset_auto_report_state()
+            return
+        if not self._edit_report_typed_fix:
+            return
+        if (ts - self._last_auto_report_at) < _AUTO_REPORT_COOLDOWN_S:
+            self._reset_auto_report_state()
+            return
+        self._reset_auto_report_state()
+        self._last_auto_report_at = ts
+        self.capture_issue_report(source="Auto (arrow-key edit)")
 
     def set_reporting_enabled(self, enabled: bool) -> None:
         self.config.reporting_enabled = bool(enabled)
@@ -3672,6 +3741,7 @@ class RetypeDaemon:
                     pending_batch=pending_batch,
                     trigger_ts=ev.timestamp,
                 )
+                self._maybe_capture_auto_edit_report(now=ev.timestamp)
             else:
                 self._forward(code, val)
                 self._clear_buffer(clear_history=True)
@@ -3681,12 +3751,18 @@ class RetypeDaemon:
         if code in RESET_KEYS:
             if code in _CURSOR_EDIT_KEYS:
                 self._mark_cursor_edit()
+            if val == 1 and code in _AUTO_REPORT_ARROW_KEYS:
+                self._arm_auto_report_on_arrow(now=ev.timestamp)
+            elif val == 1 and code == KEY_DELETE:
+                self._mark_auto_report_edit(now=ev.timestamp)
             self._forward(code, val)
             self._clear_buffer(clear_history=True)
             return
 
         # Backspace: forward and keep word buffer / chain in sync
         if code == KEY_BACKSPACE:
+            if val == 1:
+                self._mark_auto_report_edit(now=ev.timestamp)
             self._forward(code, val)
             self._last_auto = None
             if self._pending_typo_undo is not None:
@@ -3852,6 +3928,12 @@ class RetypeDaemon:
                     is_same_key_chatter = True
                 self._last_printable_ts = ev.timestamp
                 self._last_printable_code = code
+                self._last_text_key_at = ev.timestamp
+                if (
+                    self._edit_report_edited_at > 0.0
+                    and (ev.timestamp - self._edit_report_edited_at) <= _AUTO_REPORT_EDIT_WINDOW_S
+                ):
+                    self._edit_report_typed_fix = True
             if val == 1 and self._extra_space_at > 0.0:
                 extra_at = self._extra_space_at
                 self._reset_space_tracking()
@@ -4100,6 +4182,11 @@ class RetypeDaemon:
                 self.set_reporting_enabled(True)
             elif arg in ("off", "0", "false"):
                 self.set_reporting_enabled(False)
+        elif cmd == "auto_report":
+            if arg in ("on", "1", "true"):
+                self.set_auto_report_on_edit(True)
+            elif arg in ("off", "0", "false"):
+                self.set_auto_report_on_edit(False)
         elif cmd == "report":
             captured_report = self.capture_issue_report(source="ipc", note=arg)
         elif cmd == "quit":
@@ -4118,6 +4205,7 @@ class RetypeDaemon:
             "minor_typo_correction": self.config.minor_typo_correction,
             "toggle_hotkey": self.config.toggle_hotkey,
             "report_hotkey": self.config.report_hotkey,
+            "auto_report_on_edit": self.config.auto_report_on_edit,
             "reporting_enabled": self.config.reporting_enabled,
             "pid": os.getpid(),
             "uptime_s": int(time.time() - self._started_at),

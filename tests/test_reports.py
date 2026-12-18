@@ -16,11 +16,17 @@ from retype.config import Config
 from retype.daemon import RetypeDaemon
 from retype.detector import LanguageDetector
 from retype.keycodes import (
+    KEY_BACKSPACE,
     KEY_C,
+    KEY_DELETE,
+    KEY_LEFT,
+    KEY_LEFTSHIFT,
     KEY_PAUSE,
+    KEY_RIGHT,
     KEY_RIGHTCTRL,
     KEY_RIGHTSHIFT,
     KEY_SPACE,
+    KEY_UP,
     string_to_keystrokes,
 )
 from retype.reports import (
@@ -409,6 +415,131 @@ class TestIssueReporting(unittest.TestCase):
                 desktop.physical_event(KEY_RIGHTCTRL, 0),
             ])
             self.assertEqual(len(load_reports(rpath)), 1)
+
+    def test_auto_report_on_arrow_key_edit_opt_in_and_pii_safety(self) -> None:
+        import dataclasses
+
+        self.assertFalse(Config().auto_report_on_edit)
+
+        def _ev(desktop, code: int, val: int, ts: float):
+            return dataclasses.replace(desktop.physical_event(code, val), timestamp=ts)
+
+        def _tap(desktop, code: int, ts: float) -> tuple[list, float]:
+            return [_ev(desktop, code, 1, ts), _ev(desktop, code, 0, ts + 0.03)], ts + 0.06
+
+        def _type_str(desktop, text: str, ts: float) -> tuple[list, float]:
+            evs = []
+            for ch in text:
+                if ch == " ":
+                    e, ts = _tap(desktop, KEY_SPACE, ts)
+                    evs.extend(e)
+                    continue
+                ks = string_to_keystrokes(ch, "us")[0]
+                if ks.shift:
+                    evs.append(_ev(desktop, KEY_LEFTSHIFT, 1, ts))
+                    ts += 0.01
+                e, ts = _tap(desktop, ks.code, ts)
+                evs.extend(e)
+                if ks.shift:
+                    evs.append(_ev(desktop, KEY_LEFTSHIFT, 0, ts))
+                    ts += 0.01
+            return evs, ts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rpath = Path(tmp) / "reports.jsonl"
+            uploads = []
+            desktop, daemon = self._make_daemon("us", reports_file=rpath)
+            daemon._report_uploader = lambda payload, endpoint: uploads.append((payload, endpoint))
+            daemon.set_report_hotkey("none")
+            daemon.set_auto_report_on_edit(True)
+            notifications = []
+            daemon._notify = lambda msg, **kw: notifications.append(msg)
+
+            # 1) Plain Backspace without arrow key must NOT trigger
+            ts = 100.0
+            evs, ts = _type_str(desktop, "hello", ts)
+            e, ts = _tap(desktop, KEY_BACKSPACE, ts)
+            evs.extend(e)
+            e, ts = _type_str(desktop, "o ", ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            self.assertEqual(load_reports(rpath), [])
+
+            # 2) UP arrow + Backspace + typing must NOT trigger (conservative)
+            ts += 1.0
+            evs, ts = _type_str(desktop, "hello", ts)
+            e, ts = _tap(desktop, KEY_UP, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_BACKSPACE, ts)
+            evs.extend(e)
+            e, ts = _type_str(desktop, "a ", ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            self.assertEqual(load_reports(rpath), [])
+
+            # 3) LEFT arrow + Backspace WITHOUT typing a replacement must NOT trigger
+            ts += 1.0
+            evs, ts = _type_str(desktop, "hello", ts)
+            e, ts = _tap(desktop, KEY_LEFT, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_BACKSPACE, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_SPACE, ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            self.assertEqual(load_reports(rpath), [])
+
+            # 4) report_hotkey='none' disables double-tap Right Ctrl
+            for _ in range(2):
+                e, ts = _tap(desktop, KEY_RIGHTCTRL, ts)
+                daemon.process_events(e)
+            self.assertEqual(load_reports(rpath), [])
+
+            # 5) LEFT arrow + Backspace + replacement char + Space captures report + notifies
+            ts += 1.0
+            evs, ts = _type_str(desktop, "the quick", ts)
+            e, ts = _tap(desktop, KEY_LEFT, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_BACKSPACE, ts)
+            evs.extend(e)
+            e, ts = _type_str(desktop, "k ", ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            saved = load_reports(rpath)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["source"], "Auto (arrow-key edit)")
+            self.assertEqual(len(uploads), 1)
+            self.assertEqual(len(notifications), 1)
+            self.assertIn("Saved issue #1", notifications[0])
+
+            # 6) Cooldown blocks a second auto-report within 15s
+            ts += 2.0
+            evs, ts = _type_str(desktop, "again", ts)
+            e, ts = _tap(desktop, KEY_LEFT, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_DELETE, ts)
+            evs.extend(e)
+            e, ts = _type_str(desktop, "n ", ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            self.assertEqual(len(load_reports(rpath)), 1)
+
+            # 7) After cooldown, RIGHT arrow + DELETE + replacement + Space triggers,
+            #    and PII in the sentence blocks upload locally.
+            ts += 20.0
+            daemon._flight_recorder = FlightRecorder()
+            evs, ts = _type_str(desktop, "mail user@example.com now", ts)
+            e, ts = _tap(desktop, KEY_RIGHT, ts)
+            evs.extend(e)
+            e, ts = _tap(desktop, KEY_DELETE, ts)
+            evs.extend(e)
+            e, ts = _type_str(desktop, "w ", ts)
+            evs.extend(e)
+            daemon.process_events(evs)
+            saved = load_reports(rpath)
+            self.assertEqual(len(saved), 2)
+            self.assertEqual(len(uploads), 1)  # blocked by local PII check!
+            self.assertIn("private info detected", notifications[-1])
 
 
 if __name__ == "__main__":
