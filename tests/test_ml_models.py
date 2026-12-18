@@ -1092,6 +1092,90 @@ class TestMLModels(unittest.TestCase):
         # #135: ambiguous Hebrew 'לכ' ('כל' vs 'לך') stays untouched
         self.assertIsNone(il_ctx.resolve_trigram(("אז", "מה", "את", "עושה"), "לכ", "היום"))
 
+        # 5-6 char EN web-noise single adjacent swaps (positive + dict/FR/DE safety)
+        for prev_w, typed_w, exp_w in [
+            (("so", "it"), "lokos", "looks"),
+            (("make", "sure", "it's"), "goign", "going"),
+            (("talk",), "abotu", "about"),
+            (("we",), "shoudl", "should"),
+            (("it",), "woudl", "would"),
+        ]:
+            with self.subTest(wn56_pos=(prev_w, typed_w)):
+                sug = us_ctx.resolve_oov(prev_w, typed_w)
+                self.assertIsNotNone(sug, f"Expected 5-6 char web-noise swap for {prev_w} + {typed_w!r}")
+                assert sug is not None
+                self.assertEqual(sug.target, exp_w)
+
+        for prev_w, safe_w in [
+            (("in", "the"), "thees"),
+            (("un", "nouveau"), "membre"),
+            (("une", "bonne"), "offre"),
+            (("eine",), "satte"),
+            (("der",), "satte"),
+            (("sehr",), "simpel"),
+        ]:
+            with self.subTest(wn56_neg=(prev_w, safe_w)):
+                self.assertIsNone(
+                    us_ctx.resolve_oov(prev_w, safe_w),
+                    f"False positive on {prev_w} + {safe_w!r}",
+                )
+
+        # 4-char OOV exact-anagram rot3 cyclic rollovers (positive + rollover/foreign safety)
+        for prev_w, typed_w, exp_w in [
+            (("like", "screens"), "fomr", "from"),
+            (("coming",), "fomr", "from"),
+            (("work",), "wthi", "with"),
+            (("we", "should"), "hvea", "have"),
+        ]:
+            with self.subTest(rot3_4_pos=(prev_w, typed_w)):
+                sug = us_ctx.resolve_oov(prev_w, typed_w)
+                self.assertIsNotNone(sug, f"Expected 4-char rot3 fix for {prev_w} + {typed_w!r}")
+                assert sug is not None
+                self.assertEqual(sug.target, exp_w)
+
+        for prev_w, safe_w in [
+            (("bar",), "fomr"),
+            (("in", "the"), "fomr"),
+            (("in", "the"), "dmoe"),
+            (("use", "a"), "dmoe"),
+            (("in", "the"), "ptar"),
+            (("in", "the"), "akte"),
+        ]:
+            with self.subTest(rot3_4_neg=(prev_w, safe_w)):
+                self.assertIsNone(
+                    us_ctx.resolve_oov(prev_w, safe_w),
+                    f"False positive 4-char rot3 on {prev_w} + {safe_w!r}",
+                )
+
+        # Trigram real-word adjacent-key substitution ('foes' -> 'does') + real-word safety
+        for prev_w, w_cur, nxt_w, exp_tri in [
+            (("so", "how"), "foes", "he", "does"),
+            (("what",), "foes", "it", "does"),
+        ]:
+            with self.subTest(tri_sub_pos=(prev_w, w_cur, nxt_w)):
+                sug = us_ctx.resolve_trigram(prev_w, w_cur, nxt_w)
+                self.assertIsNotNone(sug, f"Expected trigram sub for {prev_w} {w_cur!r} {nxt_w!r}")
+                assert sug is not None
+                self.assertEqual(sug.target, exp_tri)
+
+        for prev_w, w_cur, nxt_w in [
+            (("their",), "foes", "in"),
+            (("his",), "foes", "were"),
+            (("how",), "foes", "fight"),
+            (("many",), "foes", "he"),
+        ]:
+            with self.subTest(tri_sub_neg=(prev_w, w_cur, nxt_w)):
+                self.assertIsNone(
+                    us_ctx.resolve_trigram(prev_w, w_cur, nxt_w),
+                    f"False positive trigram sub on {prev_w} {w_cur!r} {nxt_w!r}",
+                )
+
+        # Contextual space-shift web-noise half ('fix it as yo usee' -> 'you see')
+        ss_res = us_ctx.resolve_space_shift(("fix", "it", "as"), "yo", "usee")
+        self.assertIsNotNone(ss_res)
+        assert ss_res is not None
+        self.assertEqual((ss_res[0], ss_res[1]), ("you", "see"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

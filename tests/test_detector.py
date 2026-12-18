@@ -8178,6 +8178,115 @@ class TestDetector(unittest.TestCase):
                     self.det.suggest_minor_typo(string_to_keystrokes(safe_5, "us"), "us")
                 )
 
+        # Hebrew 5-char OOV hardware-confirmed same-finger adjacent-key mash ('נשמצע' -> 'נשמע')
+        res_he5m = self.det.suggest_minor_typo(
+            string_to_keystrokes("נשמצע", "il"), "il", mash_pairs=((2, 3),)
+        )
+        self.assertIsNotNone(res_he5m)
+        assert res_he5m is not None
+        self.assertEqual(res_he5m.to_text, "נשמע")
+        self.assertIsNone(self.det.suggest_minor_typo(string_to_keystrokes("נשמצע", "il"), "il"))
+        for safe_he5 in ("מטענם", "שולחן", "מחברת", "בבניין"):
+            with self.subTest(neg_he5_mash=safe_he5):
+                self.assertIsNone(
+                    self.det.suggest_minor_typo(
+                        string_to_keystrokes(safe_he5, "il"),
+                        "il",
+                        mash_pairs=((0, 1), (1, 2), (2, 3), (3, 4)),
+                    )
+                )
+
+        # English comma-late 1-char space-shift ('conversations,a nd' -> 'conversations, and')
+        for prev_cl, cur_cl, exp_cl in [
+            ("conversations,a", "nd", "conversations, and"),
+            ("conversatinos,a", "nd", "conversations, and"),
+            ("hello,b", "ut", "hello, but"),
+            ("items,w", "ith", "items, with"),
+            ("Hello,a", "nd.", "Hello, and."),
+        ]:
+            with self.subTest(comma_late_pos=(prev_cl, cur_cl)):
+                res_cl = self.det.suggest_space_before_comma_typo(
+                    string_to_keystrokes(prev_cl, "us"),
+                    string_to_keystrokes(cur_cl, "us"),
+                    "us",
+                )
+                self.assertIsNotNone(res_cl, f"Expected comma-late fix for {prev_cl!r} {cur_cl!r}")
+                assert res_cl is not None
+                self.assertEqual(res_cl.to_text, exp_cl)
+
+        for prev_cln, cur_cln, raw_ctx in [
+            ("a,b", "c", ()),
+            ("x,a", "nd", ()),
+            ("foo,a", "b", ()),
+            ("a,b,a", "nd", ()),
+            ("HELLO,a", "nd", ()),
+            ("fooBar,a", "nd", ()),
+            ("item1,a", "nd", ()),
+            ("hello,a", "nd", ("SELECT", "col")),
+            ("hello,a", "nd", ("def",)),
+            ("hello,a", "nd", ("def", "fn(")),
+            ("hello,a", "nd", ("call(arg",)),
+            # Hebrew-on-US 'ת' on KEY_COMMA must stay untouched
+            ("ang,h", "nd", ()),
+            ("vhh,v", "nd", ()),
+            ("chu,r", "nd", ()),
+        ]:
+            with self.subTest(comma_late_neg=(prev_cln, cur_cln, raw_ctx)):
+                self.assertIsNone(
+                    self.det.suggest_space_before_comma_typo(
+                        string_to_keystrokes(prev_cln, "us"),
+                        string_to_keystrokes(cur_cln, "us"),
+                        "us",
+                        prev_raw_tokens=raw_ctx,
+                    )
+                )
+
+        # English contextual space-shift web-noise tier ('fix it as yo usee' -> 'you see')
+        res_yo = self.det.suggest_space_shift_typo(
+            string_to_keystrokes("yo", "us"),
+            string_to_keystrokes("usee", "us"),
+            "us",
+            prev_context_words=["fix", "it", "as"],
+        )
+        self.assertIsNotNone(res_yo)
+        assert res_yo is not None
+        self.assertEqual(res_yo.to_text, "you see")
+
+        # Ambiguous / real-word / multi-edit safety: intentionally untouched
+        self.assertIsNone(
+            self.det.suggest_trigram_context_typo(
+                string_to_keystrokes("ah", "us"),
+                string_to_keystrokes("col", "us"),
+                string_to_keystrokes("thank", "us"),
+                "us",
+            )
+        )
+        self.assertIsNone(
+            self.det.suggest_trigram_context_typo(
+                string_to_keystrokes("when", "us"),
+                string_to_keystrokes("no", "us"),
+                string_to_keystrokes("usbs", "us"),
+                "us",
+            )
+        )
+        self.assertIsNone(
+            self.det.suggest_trigram_context_typo(
+                string_to_keystrokes("what", "us"),
+                string_to_keystrokes("i", "us"),
+                string_to_keystrokes("he", "us"),
+                "us",
+            )
+        )
+        self.assertIsNone(
+            self.det.suggest_trigram_context_typo(
+                string_to_keystrokes("gov", "us"),
+                string_to_keystrokes("ver", "us"),
+                string_to_keystrokes("new", "us"),
+                "us",
+                prev_context_words=["retype", "-"],
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

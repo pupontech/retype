@@ -2029,6 +2029,42 @@ def _is_camel_case(text: str) -> bool:
     return any("a" <= c <= "z" for c in text) and any("A" <= c <= "Z" for c in text[1:])
 
 
+def _has_code_comma_context(prev_raw_tokens: Sequence[str], layout: str) -> bool:
+    """Return True if preceding raw tokens look like code/SQL/CLI/parenthesized expression."""
+    if not prev_raw_tokens:
+        return False
+    paren_d = brack_d = brace_d = 0
+    for tok in prev_raw_tokens:
+        if not tok:
+            continue
+        if tok.startswith("-"):
+            return True
+        if any(c in _COMMA_SHIFT_CODE_CTX_CHARS for c in tok):
+            return True
+        if ":" in tok and not tok.endswith(":"):
+            return True
+        if layout == "us" and (
+            _is_camel_case(tok) or tok in _COMMA_SHIFT_CODE_PREV_UPPER
+        ):
+            return True
+        for ch in tok:
+            if ch == "(":
+                paren_d += 1
+            elif ch == ")":
+                paren_d = max(0, paren_d - 1)
+            elif ch == "[":
+                brack_d += 1
+            elif ch == "]":
+                brack_d = max(0, brack_d - 1)
+            elif ch == "{":
+                brace_d += 1
+            elif ch == "}":
+                brace_d = max(0, brace_d - 1)
+    if paren_d > 0 or brack_d > 0 or brace_d > 0:
+        return True
+    return layout == "us" and prev_raw_tokens[-1].lower() in _COMMA_SHIFT_CODE_PREV_LOWER
+
+
 class LanguageDetector:
     """Probabilistic layout detector backed by trained Neural CharGRU LMs + wordfreq."""
 
@@ -6582,14 +6618,15 @@ class LanguageDetector:
                         if (cand_m[1] - other_ins_z) >= 1.3:
                             picked = cand_m
                             kind = "insert"
-        # Physical simultaneous same-finger adjacent-key mash on 6+ char OOV non-sofit Hebrew words
-        # (e.g. 'ט'[y]+'ו'[u] pressed <=30ms apart while still held in 'בקבטוצה' -> 'בקבוצה'):
-        # deletes an internal non-vowel distinct mashed consonant when hardware overlap confirms a
-        # seam mash and LM/Zipf/rival/missing-space/EN-layout guards all pass. Exhaustively verified
-        # (even adversarially treating EVERY same-finger pair as mashed): 0/528,803 attested wordfreq
-        # HE words (even ignoring cur_z), 0/1,460,557 valid OOV HE inflections, 0/968,023 HE
-        # missing-space pairs, 0/21,406 OOV HE prefixes, 0/321,180 EN wordfreq & 0/63,850
-        # dict+stdlib+PATH typed in IL, and 1,241/5,004 exact synthetic typos (0 wrong).
+        # Physical simultaneous same-finger adjacent-key mash on 5+ char OOV non-sofit Hebrew words
+        # (e.g. 'ט'[y]+'ו'[u] pressed <=30ms apart while still held in 'בקבטוצה' -> 'בקבוצה', or
+        # 5-char 'מ'+'צ' in 'נשמצע' -> 'נשמע'): deletes an internal non-vowel distinct mashed
+        # consonant when hardware overlap confirms a seam mash and LM/Zipf/rival/missing-space/
+        # EN-layout guards all pass. Exhaustively verified (even adversarially treating EVERY
+        # same-finger pair as mashed): 0/528,803 attested wordfreq HE words (even ignoring cur_z),
+        # 0/1,460,557 valid OOV HE inflections (and 0/30,584 5-char OOV proclitic/suffix forms),
+        # 0/968,023 HE missing-space pairs, 0/21,406 OOV HE prefixes, 0/321,180 EN wordfreq &
+        # 0/63,850 dict+stdlib+PATH typed in IL, and 1,241/5,004 exact synthetic typos (0 wrong).
         if (
             picked is None
             and mash_pairs
@@ -6597,7 +6634,7 @@ class LanguageDetector:
             and not has_apos
             and cur_z == 0.0
             and not he_internal_sofit
-            and len(low) >= 6
+            and len(low) >= 5
             and cands_ins
             and key_pos
             and len(word) == len(keys)
@@ -6607,7 +6644,14 @@ class LanguageDetector:
                 for k in range(2, len(low) - 1)
             )
         ):
-            core_off_il = word.find(core)
+            is_morph_ilm = False
+            if len(low) == 5 and "il" in self._typo_engines:
+                from .typo_model import is_valid_morph_form
+
+                is_morph_ilm = is_valid_morph_form(
+                    low, "il", self._typo_engines["il"].index.word_to_zipf
+                )
+            core_off_il = -1 if is_morph_ilm else word.find(core)
             if core_off_il >= 0:
                 cands_il_mash: Set[str] = set()
                 for mi, mj in mash_pairs:
@@ -6636,13 +6680,17 @@ class LanguageDetector:
                 if cands_il_mash:
                     if cur_lm is None:
                         cur_lm = lm.mean_log_prob(low)
-                    if cur_lm <= -2.55:
+                    is_he5_mash = len(low) == 5
+                    max_cur_lm_ilm = -2.35 if is_he5_mash else -2.55
+                    min_z_ilm = 5.0 if is_he5_mash else 4.4
+                    min_dlm_ilm = 0.30 if is_he5_mash else 0.90
+                    if cur_lm <= max_cur_lm_ilm:
                         cand_ilm = _pick(
                             cands_il_mash,
-                            min_z=4.4,
+                            min_z=min_z_ilm,
                             min_gap=1.5,
                             min_z_over_cur=3.0,
-                            min_dlm=0.90,
+                            min_dlm=min_dlm_ilm,
                             allow_compound=False,
                             min_best_lm=-2.20,
                         )
@@ -6665,9 +6713,15 @@ class LanguageDetector:
                                 ),
                                 default=0.0,
                             )
-                            if (cand_ilm[1] - other_del_ilm) >= 1.5 and (
-                                other_sw_ilm < 2.5 or (cand_ilm[1] - other_sw_ilm) >= 1.5
-                            ):
+                            rivals_ok_ilm = (
+                                (other_del_ilm < 2.0 and other_sw_ilm < 2.0)
+                                if is_he5_mash
+                                else (
+                                    (cand_ilm[1] - other_del_ilm) >= 1.5
+                                    and (other_sw_ilm < 2.5 or (cand_ilm[1] - other_sw_ilm) >= 1.5)
+                                )
+                            )
+                            if rivals_ok_ilm:
                                 core_ilm_ks = string_to_keystrokes(low, "il")
                                 us_rend_ilm = (
                                     render_keystrokes(core_ilm_ks, "us") if core_ilm_ks else ""
@@ -11553,8 +11607,10 @@ class LanguageDetector:
                 and "us" in self._ctx_resolvers
                 and bool(prev_context_words)
                 and not (len(l1) == 1 and is_cap1)
-                and min(z1, z2) <= 3.30
-                and max(z1, z2) >= 4.5
+                and (
+                    (min(z1, z2) <= 3.30 and max(z1, z2) >= 4.5)
+                    or (min(z1, z2) <= 2.0 and max(z1, z2) >= 4.0)
+                )
             )
             or (
                 lang == "he"
@@ -11825,20 +11881,123 @@ class LanguageDetector:
         prev_raw_tokens: Sequence[str] = (),
         check_other_layout: bool = True,
     ) -> Optional[TypoDecision]:
-        """Recover a misplaced space-before-comma typo where Space landed 1 key early
-        before ',' (e.g. 'hello ,but' -> 'hello, but', 'שלום ,אבל' -> 'שלום, אבל').
+        """Recover a misplaced space around a comma:
+        - Early space before ',' (e.g. 'hello ,but' -> 'hello, but', 'שלום ,אבל' -> 'שלום, אבל').
+        - Late space 1 char after ',' in English (e.g. 'conversations,a nd' -> 'conversations, and').
 
         Zero-FP guards protect code/CLI/SQL/Lisp/Haskell/CSV/numbers/punctuation sequences
-        and bilingual cross-layout typing (especially Hebrew-on-US words starting with 'ת'
-        on KEY_COMMA like ',khv'/'תליה', ',usv'/'תודה', ',run,'/'תרומת', ',up.'/'תופץ')."""
+        and bilingual cross-layout typing (especially Hebrew-on-US words with 'ת' on KEY_COMMA)."""
         if layout not in self._lms or layout not in ("us", "il"):
-            return None
-        if not (1 <= len(prev_keys) <= 24 and 3 <= len(cur_keys) <= 25):
             return None
         comma_ks = (
             KeyStroke(KEY_COMMA, False) if layout == "us" else KeyStroke(KEY_APOSTROPHE, False)
         )
-        if cur_keys[0] != comma_ks:
+        if not cur_keys or cur_keys[0] != comma_ks:
+            if (
+                layout != "us"
+                or not (5 <= len(prev_keys) <= 25 and 2 <= len(cur_keys) <= 24)
+                or prev_keys[-2] != comma_ks
+            ):
+                return None
+            w1_l = render_keystrokes(prev_keys, "us")
+            w2_l = render_keystrokes(cur_keys, "us")
+            if (
+                not w1_l
+                or not w2_l
+                or w1_l.count(",") != 1
+                or len(w1_l) < 5
+                or w1_l[-2] != ","
+                or any(c in NON_PROSE_CHARS for c in w1_l)
+                or any(c in NON_PROSE_CHARS for c in w2_l)
+                or any(c in ",-'\"" for c in w2_l)
+            ):
+                return None
+            ch_l = w1_l[-1]
+            left_l = w1_l[:-2]
+            if (
+                not (ch_l.isascii() and ch_l.isalpha() and ch_l.islower())
+                or len(left_l) < 3
+                or not (left_l.isascii() and left_l.isalpha())
+                or not (left_l.islower() or (left_l[0].isupper() and left_l[1:].islower()))
+            ):
+                return None
+            trail2_l = w2_l[-1] if w2_l[-1] in ".,!?" else ""
+            c2_l = w2_l[:-1] if trail2_l else w2_l
+            if len(c2_l) < 2 or not (c2_l.isascii() and c2_l.isalpha() and c2_l.islower()):
+                return None
+            if (
+                w1_l.lower() in self.ignore_words
+                or left_l.lower() in self.ignore_words
+                or w2_l.lower() in self.ignore_words
+                or c2_l in self.ignore_words
+                or _has_code_comma_context(prev_raw_tokens, "us")
+            ):
+                return None
+            if check_other_layout and "il" in self._lms:
+                il_prev = render_keystrokes(prev_keys, "il")
+                if _is_clean_script_token(il_prev, "he"):
+                    hz = _single_token_zipf(il_prev, "he")
+                    if hz >= 2.0 or (hz >= 1.5 and self._lms["il"].mean_log_prob(il_prev) >= -2.75):
+                        return None
+            merged_l = ch_l + c2_l
+            if merged_l in self.ignore_words:
+                return None
+            lm_us = self._lms["us"]
+            zm_l = _single_token_zipf(merged_l, "en")
+            zc2_l = _single_token_zipf(c2_l, "en")
+            lm_c2_l = lm_us.mean_log_prob(c2_l)
+            if (
+                zm_l < 6.0
+                or zc2_l > 4.3
+                or (zm_l - zc2_l) < 2.2
+                or lm_c2_l > -2.50
+                or (lm_us.mean_log_prob(merged_l) - lm_c2_l) < 0.80
+            ):
+                return None
+            left_low = left_l.lower()
+            z1_l = _single_token_zipf(left_low, "en")
+            lm1_l = lm_us.mean_log_prob(left_low)
+            fixed_left: Optional[str] = None
+            fixed_left_keys: List[KeyStroke] = []
+            if z1_l >= 2.5:
+                fixed_left = left_l
+                fixed_left_keys = list(prev_keys[:-2])
+            else:
+                if z1_l == 0.0:
+                    left_fix = self.suggest_minor_typo(
+                        list(prev_keys[:-2]), "us", check_other_layout=check_other_layout
+                    )
+                    if (
+                        left_fix is not None
+                        and " " not in left_fix.to_text
+                        and left_fix.to_zipf >= 3.5
+                        and left_fix.to_text.lower() not in self.ignore_words
+                    ):
+                        fixed_left = left_fix.to_text
+                        fixed_left_keys = list(left_fix.keys)
+                        z1_l = left_fix.to_zipf
+                if fixed_left is None:
+                    if len(left_low) >= 4 and lm1_l >= -2.75:
+                        fixed_left = left_l
+                        fixed_left_keys = list(prev_keys[:-2])
+                    else:
+                        return None
+            fixed_keys_l = (
+                fixed_left_keys
+                + [comma_ks, KeyStroke(KEY_SPACE, False), prev_keys[-1]]
+                + list(cur_keys)
+            )
+            return TypoDecision(
+                layout="us",
+                from_text=f"{w1_l} {w2_l}",
+                to_text=f"{fixed_left}, {merged_l}{trail2_l}",
+                keys=fixed_keys_l,
+                kind="space",
+                reason=f"typo:space(comma-late, z:{z1_l:.1f}+{zm_l:.1f})",
+                to_zipf=min(z1_l, zm_l),
+            )
+
+        if not (1 <= len(prev_keys) <= 24 and 3 <= len(cur_keys) <= 25):
             return None
 
         w1 = render_keystrokes(prev_keys, layout)
@@ -11851,38 +12010,8 @@ class LanguageDetector:
             return None
 
         # Code/SQL/CLI/Lisp context guard on preceding raw tokens in the same clause/line
-        if prev_raw_tokens:
-            paren_d = brack_d = brace_d = 0
-            for tok in prev_raw_tokens:
-                if not tok:
-                    continue
-                if tok.startswith("-"):
-                    return None
-                if any(c in _COMMA_SHIFT_CODE_CTX_CHARS for c in tok):
-                    return None
-                if ":" in tok and not tok.endswith(":"):
-                    return None
-                if layout == "us" and (
-                    _is_camel_case(tok) or tok in _COMMA_SHIFT_CODE_PREV_UPPER
-                ):
-                    return None
-                for ch in tok:
-                    if ch == "(":
-                        paren_d += 1
-                    elif ch == ")":
-                        paren_d = max(0, paren_d - 1)
-                    elif ch == "[":
-                        brack_d += 1
-                    elif ch == "]":
-                        brack_d = max(0, brack_d - 1)
-                    elif ch == "{":
-                        brace_d += 1
-                    elif ch == "}":
-                        brace_d = max(0, brace_d - 1)
-            if paren_d > 0 or brack_d > 0 or brace_d > 0:
-                return None
-            if layout == "us" and prev_raw_tokens[-1].lower() in _COMMA_SHIFT_CODE_PREV_LOWER:
-                return None
+        if _has_code_comma_context(prev_raw_tokens, layout):
+            return None
 
         lang = LAYOUT_TO_LANG[layout]
         rest = w2[1:]

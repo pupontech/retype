@@ -24,15 +24,19 @@ from retype.keycodes import (
     KEY_4,
     KEY_A,
     KEY_APOSTROPHE,
+    KEY_B,
     KEY_BACKSPACE,
     KEY_C,
     KEY_ENTER,
+    KEY_G,
     KEY_L,
     KEY_LEFT,
     KEY_LEFTALT,
     KEY_LEFTCTRL,
     KEY_LEFTMETA,
     KEY_LEFTSHIFT,
+    KEY_M,
+    KEY_N,
     KEY_PAUSE,
     KEY_RIGHTALT,
     KEY_RIGHTCTRL,
@@ -7024,6 +7028,91 @@ class TestEnglishOnlyMode(unittest.TestCase):
         )
         self.assertTrue(dm_id._try_idle_correction(now=dm_id._last_key_time + 1.0))
         self.assertEqual(d_id.text, "save the document.")
+
+    def test_report_triage_dec18_fixes_and_safety_daemon_replay(self) -> None:
+        """End-to-end daemon replay for the Dec 18 general typo classes:
+        - BOS Hebrew 5-char overlapping same-finger mash ('נשמצע' -> 'נשמע')
+        - EN 5-6 char web-noise swaps ('lokos' -> 'looks', 'goign' -> 'going')
+        - EN 4-char OOV rot3 rollover ('screens fomr' -> 'screens from')
+        - EN contextual space-shift web-noise ('as yo usee' -> 'as you see')
+        - EN trigram real-word adjacent substitution ('how foes he' -> 'how does he')
+        - EN comma-late space-shift ('conversatinos,a nd' -> 'conversations, and')
+        while keeping ambiguous/real-word sequences untouched."""
+        def _make_bilingual(initial_layout: str = "us"):
+            desktop = SimulatedPassthroughDesktop(initial_layout=initial_layout)
+            cfg = Config(
+                enabled=True,
+                layouts=["us", "il"],
+                min_word_length=2,
+                key_delay_ms=0.0,
+                pre_delete_settle_ms=0.0,
+                switch_settle_ms=0.0,
+                switch_timeout_ms=100.0,
+            )
+            self.shared_detector.ignore_words = set()
+            daemon = RetypeDaemon(
+                config=cfg,
+                layout_mgr=desktop,
+                detector=self.shared_detector,
+                monitor=desktop,
+                vkbd=desktop,
+            )
+            return desktop, daemon
+
+        # 1) BOS Hebrew 5-char overlapping mash (KEY_N + KEY_M 5ms apart while held)
+        d_he, dm_he = _make_bilingual("il")
+        t0 = time.monotonic()
+        seq = [
+            (KEY_B, 1, 0.000),
+            (KEY_B, 0, 0.068),
+            (KEY_A, 1, 0.088),
+            (KEY_N, 1, 0.166),
+            (KEY_M, 1, 0.171),
+            (KEY_A, 0, 0.209),
+            (KEY_G, 1, 0.241),
+            (KEY_M, 0, 0.248),
+            (KEY_SPACE, 1, 0.316),
+            (KEY_N, 0, 0.321),
+            (KEY_G, 0, 0.344),
+            (KEY_SPACE, 0, 0.415),
+        ]
+        evs = []
+        for code, val, off in seq:
+            ev = d_he.physical_event(code, val)
+            evs.append(
+                RawKeyEvent(
+                    code=ev.code,
+                    value=ev.value,
+                    is_pointer=False,
+                    device_name="SimKeyboard",
+                    timestamp=t0 + off,
+                )
+            )
+        dm_he.process_events(evs)
+        self.assertEqual(d_he.text, "נשמע ")
+
+        # 2) English positives & negative safety sentences
+        for typed_sentence, expected in [
+            ("so it lokos like screens fomr the app", "so it looks like screens from the app "),
+            ("fix it as yo usee fit.", "fix it as you see fit. "),
+            ("make sure it's goign well", "make sure it's going well "),
+            ("so how foes he have", "so how does he have "),
+            ("real conversatinos,a nd not", "real conversations, and not "),
+            ("real conversatinos,a nd.", "real conversations, and. "),
+            ("Hello,a nd welcome", "Hello, and welcome "),
+            # Negative safety: intentionally untouched
+            ("ah col thank you.", "ah col thank you. "),
+            ("when no usbs)", "when no usbs) "),
+            ("what i he building", "what i he building "),
+            ("retype - gov ver new issues", "retype - gov ver new issues "),
+        ]:
+            with self.subTest(sentence=typed_sentence):
+                d, dm = _make_bilingual("us")
+                for w in typed_sentence.split(" "):
+                    dm.process_events(
+                        _tap_keystrokes(d, string_to_keystrokes(w, "us"), trailing_space=True)
+                    )
+                self.assertEqual(d.text, expected)
 
 
 if __name__ == "__main__":

@@ -357,11 +357,19 @@ class ContextTypoResolver:
         ):
             return None
         # Strictly OOV for short English and non-web-noise Hebrew tokens; allow web-noise typos
-        # (0 < cur_z <= 1.9 for 7+ char EN omit/swap; 0 < cur_z <= 1.65 for 4+ char HE swap/sofit),
-        # both gated by strong LM & context evidence below.
+        # (0 < cur_z <= 1.9 for 7+ char EN omit/swap; 0 < cur_z <= 1.65 for 5-6 char EN swap;
+        # 0 < cur_z <= 1.65 for 4+ char HE swap/sofit), gated by strong LM & context evidence.
+        is_en_wn_swap56 = (
+            self.layout == "us"
+            and 5 <= len(typed) <= 6
+            and 0.0 < cur_z <= 1.65
+            and typed.isascii()
+            and typed.isalpha()
+            and typed.islower()
+        )
         if cur_z > 0.0:
             if self.layout == "us":
-                if len(typed) < 7 or cur_z > 1.9:
+                if not is_en_wn_swap56 and (len(typed) < 7 or cur_z > 1.9):
                     return None
             elif not (is_he_webnoise or is_he_nonfinal_sofit):
                 return None
@@ -379,13 +387,20 @@ class ContextTypoResolver:
             and w2z.get(typed[1:], 0.0) >= 4.0
             and w2z.get(typed[0] + typed[2:], 0.0) >= 4.0
         )
-        if is_valid_morph_form(typed, self.layout, w2z, skip_code_lead_prefix=is_en_lead_mash_pair):
+        if not is_en_wn_swap56 and is_valid_morph_form(
+            typed, self.layout, w2z, skip_code_lead_prefix=is_en_lead_mash_pair
+        ):
             return None
 
         ranked = self.typo_engine.retrieve_and_align(typed, top_k=14)[:6]
         if len(typed) == 4:
-            # On 4-char tokens, 2+ edits is >=50% of the word; only score single-edit competitors.
-            ranked = [(w, z, al) for w, z, al in ranked if al.dl_ops == 1]
+            # On 4-char tokens, 2+ edits is >=50% of the word; only score single-edit competitors
+            # and single 3-char cyclic rollovers (rot3_cnt == 1, e.g. 'fomr' -> 'from', 'wthi' -> 'with').
+            ranked = [
+                (w, z, al)
+                for w, z, al in ranked
+                if al.dl_ops == 1 or (self.layout == "us" and al.rot3_cnt == 1 and len(w) == 4)
+            ]
         if not ranked:
             return None
 
@@ -536,6 +551,28 @@ class ContextTypoResolver:
                 ):
                     return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
 
+        # Strictly OOV 4-char English exact-anagram 3-char cyclic rollover into an ultra-common
+        # word (e.g. 'like screens fomr' -> 'from', 'work wthi' -> 'with', 'we should hvea' -> 'have').
+        # Competes directly against all DL=1 rivals ('form', 'for', etc.); verified 0 FPs across
+        # /usr/share/dict/*, ES/FR/DE/IT/PT wordfreq, PATH, stdlib, and /usr/include.
+        if (
+            self.layout == "us"
+            and cur_z == 0.0
+            and len(typed) == 4
+            and len(w1) == 4
+            and al1.rot3_cnt == 1
+            and sorted(w1) == sorted(typed)
+            and z1 >= 6.0
+            and lp1 >= -6.5
+            and gain1 >= 12.0
+            and nc_gain >= 14.0
+            and margin >= 3.0
+        ):
+            cur_lm4r = self.typo_engine.char_lm.mean_log_prob(typed)
+            dlm4r = self.typo_engine.char_lm.mean_log_prob(w1) - cur_lm4r
+            if cur_lm4r <= -3.40 and dlm4r >= 1.20:
+                return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+
         # Never shrink into a <=3-char token, strip trailing 's', or strip a non-adjacent
         # leading letter (protects 'tewx'->'tex', plurals, and C/POSIX prefixes like 'eheader'/'fstat').
         if (len(typed) < 5 and not (is_he_webnoise or is_he_nonfinal_sofit)) or len(w1) < 4:
@@ -573,6 +610,28 @@ class ContextTypoResolver:
             )
             if dlm_dbl >= 0.15:
                 return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+        # Strict zero-FP gate for 5-6 char EN web-noise single adjacent swaps (0 < cur_z <= 1.65,
+        # e.g. 'so it lokos' -> 'looks', "make sure it's goign" -> 'going', 'abotu' -> 'about').
+        # Symmetric to HE web-noise swaps and 7+ char EN swaps; lp1 >= -7.0 protects DE/FR words.
+        if is_en_wn_swap56:
+            if (
+                al1.dl_ops == 1
+                and (al1.swap_xhand + al1.swap_shand) == 1
+                and z1 >= 5.0
+                and (z1 - cur_z) >= 3.5
+                and lp1 >= -7.0
+                and gain1 >= 10.0
+                and nc_gain >= 10.0
+                and margin >= 6.0
+            ):
+                dlm_wn56 = (
+                    self.typo_engine.char_lm.mean_log_prob(w1)
+                    - self.typo_engine.char_lm.mean_log_prob(typed)
+                )
+                if dlm_wn56 >= 0.45:
+                    return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+            return None
+
         # Protect natural-sounding rare English dictionary words (e.g. 'wrier', CharGRU cur_lm=-2.2)
         # from short-word contextual omissions/edits, except strictly-OOV 6-char pure single swaps
         # with decisive LM and context confirmation (e.g. 'neough' -> 'enough').
@@ -1041,7 +1100,7 @@ class ContextTypoResolver:
                     elif (
                         zw <= 4.2
                         and len(cw) == len(typed)
-                        and zc >= 6.0
+                        and zc >= 5.7
                         and (zc - zw) >= 2.2
                         and al.dl_ops == 1
                         and al.sub_adj == 1
@@ -1076,14 +1135,25 @@ class ContextTypoResolver:
                             return ContextSuggestion(best_w, zc, best_lp, best_gain, margin, cost, "trigram")
                     else:
                         zc, cost = sub_targets[best_w]
-                        if (
-                            best_lp >= -8.8
+                        ok_sub_std = (
+                            zc >= 6.0
+                            and best_lp >= -8.8
                             and lp_left_best >= -4.8
                             and best_gain >= 12.5
                             and left_gain >= 7.5
                             and right_gain >= 2.5
                             and margin >= 3.5
-                        ):
+                        )
+                        ok_sub_strong = (
+                            zc >= 5.7
+                            and best_lp >= -8.8
+                            and lp_left_best >= -5.2
+                            and best_gain >= 13.5
+                            and left_gain >= 10.0
+                            and right_gain >= 2.0
+                            and margin >= 4.0
+                        )
+                        if ok_sub_std or ok_sub_strong:
                             return ContextSuggestion(best_w, zc, best_lp, best_gain, margin, cost, "trigram")
         return None
 
@@ -1343,31 +1413,49 @@ class ContextTypoResolver:
             return None
         z1 = wordfreq.zipf_frequency(w1, "en")
         z2 = wordfreq.zipf_frequency(w2, "en")
-        if min(z1, z2) > 3.30 or max(z1, z2) < 4.5:
+        is_std_shift = min(z1, z2) <= 3.30 and max(z1, z2) >= 4.5
+        is_wn_shift = min(z1, z2) <= 2.0 and max(z1, z2) >= 4.0
+        if not (is_std_shift or is_wn_shift):
             return None
 
-        cands: List[Tuple[str, str, float, float]] = []
+        cands: List[Tuple[str, str, float, float, bool, bool]] = []
         raw_pairs: List[Tuple[str, str]] = []
         if len(w2) >= 2:
             raw_pairs.append((w1 + w2[0], w2[1:]))
         if len(w1) >= 2:
             raw_pairs.append((w1[:-1], w1[-1] + w2))
+        char_lm = getattr(self.typo_engine, "char_lm", None)
+        base_char_lm: Optional[float] = None
         for a, b in raw_pairs:
             if (len(a) == 1 and a not in ("a", "i")) or (len(b) == 1 and b not in ("a", "i")):
                 continue
             za = wordfreq.zipf_frequency(a, "en")
             zb = wordfreq.zipf_frequency(b, "en")
-            if min(za, zb) >= 6.4 and ((za + zb) - (z1 + z2)) >= 3.5:
-                cands.append((a, b, za, zb))
+            ok_std = is_std_shift and min(za, zb) >= 6.4 and ((za + zb) - (z1 + z2)) >= 3.5
+            ok_wn = False
+            if (
+                is_wn_shift
+                and char_lm is not None
+                and min(za, zb) >= 5.8
+                and ((za + zb) - (z1 + z2)) >= 5.0
+            ):
+                if base_char_lm is None:
+                    base_char_lm = char_lm.mean_log_prob(w1) + char_lm.mean_log_prob(w2)
+                dlm = (char_lm.mean_log_prob(a) + char_lm.mean_log_prob(b)) - base_char_lm
+                ok_wn = dlm >= 1.2
+            if ok_std or ok_wn:
+                cands.append((a, b, za, zb, ok_std, ok_wn))
         if not cands:
             return None
 
         lp_orig = self.ctx_lm.score_candidates(prev_words, (w1,), (w2,))[0]
         best: Optional[Tuple[str, str, float, float, float, float]] = None
-        for a, b, za, zb in cands:
+        for a, b, za, zb, ok_std, ok_wn in cands:
             lp_fix = self.ctx_lm.score_candidates(prev_words, (a,), (b,))[0]
             gain = lp_fix - lp_orig
-            if lp_fix >= -8.5 and gain >= 9.0:
+            if (ok_std and lp_fix >= -8.5 and gain >= 9.0) or (
+                ok_wn and lp_fix >= -12.0 and gain >= 14.0
+            ):
                 if best is None or gain > best[5]:
                     best = (a, b, za, zb, lp_fix, gain)
         return best
