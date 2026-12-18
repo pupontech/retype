@@ -2621,18 +2621,16 @@ class LanguageDetector:
             ):
                 required_margin = min(required_margin, 2.90)
 
-            # At a sentence start (ctx==0), a short (<=4 char) US token whose Hebrew
-            # rendering is only weakly/moderately attested (zipf < 4.5) is at least as likely
-            # to be an intended identifier/abbreviation as a wrong-layout word, especially
-            # after tab-switch/backspace chaos has wiped the sentence context (e.g. US
-            # 'xpro' -> IL 'ספרם' z=3.13, margin +2.87, must not switch; legit switches
-            # like 'akbu' -> 'שלנו' z=5.86 / margin +6.18 and 'zv' -> 'זה' z=6.98 pass).
-            # IL->US acronym switches ('wdym', '@grok') are unaffected.
+            # A short (<=4 char) US token whose Hebrew rendering is only weakly/moderately
+            # attested (zipf < 4.5) is at least as likely to be an intended
+            # identifier/abbreviation or English typo (e.g. 'btho' -> 'both',
+            # 'xpro' -> 'ספרם' z=3.13) as a wrong-layout word (both at sentence start
+            # and mid-sentence). High-frequency Hebrew switches ('akbu' -> 'שלנו' z=5.86,
+            # 'zv' -> 'זה' z=6.98) and IL->US acronym switches ('wdym', '@grok') are unaffected.
             if (
                 current_layout == "us"
                 and layout == "il"
                 and not peeled_prefix
-                and effective_ctx == 0
                 and len(tgt_core) <= 4
                 and cand.zipf < 4.5
             ):
@@ -5678,6 +5676,47 @@ class LanguageDetector:
                     min_z_over_cur=2.6,
                     min_dlm=0.45,
                 )
+                if picked is None:
+                    picked = _pick(
+                        cands_swap,
+                        min_z=3.5,
+                        min_gap=1.0,
+                        min_z_over_cur=2.6,
+                        min_dlm=0.30,
+                    )
+                if (
+                    picked is None
+                    and mash_pairs
+                    and len(word) == len(keys)
+                ):
+                    core_off_he8 = word.find(core)
+                    if core_off_he8 >= 0:
+                        cands_he8_mash: Set[str] = set()
+                        for mi, mj in mash_pairs:
+                            if mj != mi + 1:
+                                continue
+                            ci = mi - core_off_he8
+                            if 1 <= ci <= len(low) - 2 and low[ci] != low[ci + 1]:
+                                cands_he8_mash.add(
+                                    low[:ci] + low[ci + 1] + low[ci] + low[ci + 2 :]
+                                )
+                        if cands_he8_mash:
+                            cand_hm = _pick(
+                                cands_he8_mash,
+                                min_z=3.5,
+                                min_gap=1.0,
+                                min_z_over_cur=2.6,
+                                min_dlm=0.05,
+                            )
+                            if cand_hm is not None:
+                                bc_hm, bz_hm, _ = cand_hm
+                                rival_floor_hm = max(2.5, bz_hm - 1.0)
+                                if not any(
+                                    rv != bc_hm
+                                    and _single_token_zipf(rv, "he") >= rival_floor_hm
+                                    for rv in (cands_swap | cands_rep | cands_omit)
+                                ):
+                                    picked = cand_hm
                 if picked is not None:
                     kind = "swap"
         elif (
@@ -5883,6 +5922,43 @@ class LanguageDetector:
                     if (cand_sw9b[1] - other_sw9b_z) >= 1.5:
                         picked = cand_sw9b
                         kind = "swap"
+            if (
+                picked is None
+                and not is_title
+                and len(low) >= 10
+                and low.isascii()
+                and low.isalpha()
+                and cur_lm <= -1.95
+                and _compound_zipf(low, "en") < 3.0
+                and "us" in self._typo_engines
+            ):
+                from .typo_model import best_missing_space_split_zipf, is_valid_morph_form
+
+                w2z_sw10 = self._typo_engines["us"].index.word_to_zipf
+                if (
+                    best_missing_space_split_zipf(low, "en", w2z_sw10) < 3.0
+                    and not is_valid_morph_form(low, "us", w2z_sw10)
+                ):
+                    cand_sw10 = _pick(
+                        cands_swap,
+                        min_z=3.0,
+                        min_gap=1.0,
+                        min_z_over_cur=2.6,
+                        min_dlm=-0.05,
+                    )
+                    if cand_sw10 is not None:
+                        bc_s10, bz_s10, _ = cand_sw10
+                        rival_floor_s10 = max(2.0, bz_s10 - 1.3)
+                        rivals_s10: Set[str] = set(cands_rep) | set(cands_omit)
+                        for k_s10 in range(len(low)):
+                            rivals_s10.add(low[:k_s10] + low[k_s10 + 1 :])
+                        rivals_s10.discard(bc_s10)
+                        if not any(
+                            _single_token_zipf(rv, "en") >= rival_floor_s10
+                            for rv in rivals_s10
+                        ):
+                            picked = cand_sw10
+                            kind = "swap"
             if (
                 picked is None
                 and not is_title
@@ -6778,6 +6854,13 @@ class LanguageDetector:
                 min_z_over_cur=min_z_over_omit,
                 min_dlm=min_dlm_omit,
             )
+            if picked is not None and (cands_swap or cands_rep):
+                rival_rs_z = max(
+                    (_single_token_zipf(rc, lang) for rc in (cands_swap | cands_rep)),
+                    default=0.0,
+                )
+                if rival_rs_z >= max(3.5, picked[1] - 0.5):
+                    picked = None
             if (
                 picked is None
                 and layout == "il"
@@ -12515,6 +12598,32 @@ class LanguageDetector:
                     (lm.mean_log_prob("i") + lm.mean_log_prob(b_li) * len(b_li)) / len(low)
                 ) - w_lm
                 best = (min(za_li, zb_li) + dlm_li, "i", b_li, za_li, zb_li, dlm_li)
+            if (
+                best is None
+                and not is_title
+                and len(low) >= 5
+                and low[0] == "i"
+                and low[1] not in "aeiou"
+                and cur_z <= 2.2
+                and w_lm <= -3.15
+            ):
+                b_li_gen = low[1:]
+                zb_li_gen = _single_token_zipf(b_li_gen, "en")
+                if zb_li_gen >= 5.5:
+                    za_li_gen = _single_token_zipf("i", "en")
+                    dlm_li_gen = (
+                        (lm.mean_log_prob("i") + lm.mean_log_prob(b_li_gen) * len(b_li_gen))
+                        / len(low)
+                    ) - w_lm
+                    if dlm_li_gen >= 1.00:
+                        best = (
+                            min(za_li_gen, zb_li_gen) + dlm_li_gen,
+                            "i",
+                            b_li_gen,
+                            za_li_gen,
+                            zb_li_gen,
+                            dlm_li_gen,
+                        )
             if (
                 best is None
                 and not is_title

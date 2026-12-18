@@ -1176,6 +1176,33 @@ class TestMLModels(unittest.TestCase):
         assert ss_res is not None
         self.assertEqual((ss_res[0], ss_res[1]), ("you", "see"))
 
+        # Reports #24a (toher -> other) & #21 (necsesdiarly -> necessarily) + negative safety
+        sug_toher = us_ctx.resolve_oov(("want", "to", "be", "with"), "toher")
+        self.assertIsNotNone(sug_toher)
+        assert sug_toher is not None
+        self.assertEqual(sug_toher.target, "other")
+
+        for prev_safe_t, tok_safe_t in (
+            (("i", "talked"), "toher"),
+            (("give", "it"), "toher"),
+            (("une", "bonne"), "offre"),
+        ):
+            with self.subTest(wn56_split_neg=(prev_safe_t, tok_safe_t)):
+                self.assertIsNone(us_ctx.resolve_oov(prev_safe_t, tok_safe_t))
+
+        sug_nec = us_ctx.resolve_oov(("some", "scene", "not"), "necsesdiarly")
+        self.assertIsNotNone(sug_nec)
+        assert sug_nec is not None
+        self.assertEqual(sug_nec.target, "necessarily")
+
+        for prev_safe_l, tok_safe_l in (
+            (("some", "scene", "not"), "mercenaires"),
+            (("it", "is", "not"), "adversaires"),
+            (("we", "do", "not"), "dignitaires"),
+        ):
+            with self.subTest(len11_dl3_neg=(prev_safe_l, tok_safe_l)):
+                self.assertIsNone(us_ctx.resolve_oov(prev_safe_l, tok_safe_l))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

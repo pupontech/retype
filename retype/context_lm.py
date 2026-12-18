@@ -375,7 +375,7 @@ class ContextTypoResolver:
                 return None
         w2z = self.typo_engine.index.word_to_zipf
         split_z, split_a, split_b = best_missing_space_split(typed, self.lang, w2z)
-        if split_z >= 3.3 and not (self.layout == "us" and split_z < 5.0):
+        if split_z >= 3.3 and not (self.layout == "us" and (split_z < 5.0 or is_en_wn_swap56)):
             return None
         has_spurious_split = self.layout == "us" and split_z >= 3.3
         is_en_lead_mash_pair = (
@@ -430,6 +430,26 @@ class ContextTypoResolver:
             )
         )
         if has_spurious_split:
+            if is_en_wn_swap56:
+                if (
+                    al1.dl_ops == 1
+                    and (al1.swap_xhand + al1.swap_shand) == 1
+                    and z1 >= 5.5
+                    and (z1 - cur_z) >= 4.0
+                    and lp1 >= -7.0
+                    and gain1 >= 7.0
+                    and nc_gain >= 10.0
+                    and margin >= 8.0
+                ):
+                    lp_split_wn = self.ctx_lm.score_candidates(prev_words, (split_a,), (split_b,))[0]
+                    if (lp1 - lp_split_wn) >= 3.5:
+                        dlm_wn56_sp = (
+                            self.typo_engine.char_lm.mean_log_prob(w1)
+                            - self.typo_engine.char_lm.mean_log_prob(typed)
+                        )
+                        if dlm_wn56_sp >= 0.60:
+                            return ContextSuggestion(w1, z1, lp1, gain1, margin, al1.cost, "oov")
+                return None
             is_pure_omit = split_z < 4.6 and al1.dl_ops == 1 and al1.del_cnt == 1
             is_pure_dbl = split_z < 4.6 and is_pure_dbl_rep
             is_pure_swap = (
@@ -818,7 +838,18 @@ class ContextTypoResolver:
                 return None
             cur_lm_3 = self.typo_engine.char_lm.mean_log_prob(typed)
             dlm_3 = self.typo_engine.char_lm.mean_log_prob(w1) - cur_lm_3
-            if dlm_3 < 0.80:
+            min_dlm_3 = (
+                0.65
+                if (
+                    len(typed) >= 11
+                    and cur_lm_3 <= -2.85
+                    and lp1 >= -15.0
+                    and gain1 >= 25.0
+                    and margin >= 8.0
+                )
+                else 0.80
+            )
+            if dlm_3 < min_dlm_3:
                 return None
             if cur_lm_3 > -2.85 and not (len(typed) >= 9 and dlm_3 >= 1.20 and gain1 >= 15.0):
                 return None

@@ -7114,6 +7114,100 @@ class TestEnglishOnlyMode(unittest.TestCase):
                     )
                 self.assertEqual(d.text, expected)
 
+    def test_report_triage_dec18_evening_daemon_replay(self) -> None:
+        """End-to-end passthrough daemon replays for Reports #14-#31:
+        - #19: 'get me vids for btho' stays US on idle pause (never switches to 'נאים'), fixes to 'both' on Space
+        - #14: 'lmk when i can conclude the sesion' fixes to 'session' on idle pause (while short prefixes stay)
+        - #16a: 'find me these two sceens from ' never corrupts 'sceens' to 'screens'
+        - #24: 'no i want to be with toher ' -> 'other ', 'ijust want ' -> 'i just want '
+        - #31: mid-word switch 'vthurbhv ' -> 'האירוניה '."""
+        def _make_bilingual(initial_layout: str = "us"):
+            desktop = SimulatedPassthroughDesktop(initial_layout=initial_layout)
+            cfg = Config(
+                enabled=True,
+                layouts=["us", "il"],
+                min_word_length=2,
+                key_delay_ms=0.0,
+                pre_delete_settle_ms=0.0,
+                switch_settle_ms=0.0,
+                switch_timeout_ms=100.0,
+            )
+            self.shared_detector.ignore_words = set()
+            daemon = RetypeDaemon(
+                config=cfg,
+                layout_mgr=desktop,
+                detector=self.shared_detector,
+                monitor=desktop,
+                vkbd=desktop,
+            )
+            return desktop, daemon
+
+        # 1) #19: 'get me vids for btho' on idle pause + Space
+        d19, dm19 = _make_bilingual("us")
+        for w in ("get", "me", "vids", "for"):
+            dm19.process_events(
+                _tap_keystrokes(d19, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        dm19.process_events(
+            _tap_keystrokes(d19, string_to_keystrokes("btho", "us"), trailing_space=False)
+        )
+        self.assertFalse(dm19._try_idle_correction(now=dm19._last_key_time + 1.0))
+        self.assertEqual(d19.text, "get me vids for btho")
+        self.assertEqual(d19.layout, "us")
+        dm19.process_events(_tap_keystrokes(d19, [KeyStroke(KEY_SPACE, False)], trailing_space=False))
+        self.assertEqual(d19.text, "get me vids for both ")
+
+        # 2) #14: 'lmk when i can conclude the sesion' on idle pause + unfinished prefix safety
+        d14, dm14 = _make_bilingual("us")
+        for w in ("lmk", "when", "i", "can", "conclude", "the"):
+            dm14.process_events(
+                _tap_keystrokes(d14, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        dm14.process_events(
+            _tap_keystrokes(d14, string_to_keystrokes("sesion", "us"), trailing_space=False)
+        )
+        self.assertTrue(dm14._try_idle_correction(now=dm14._last_key_time + 1.0))
+        self.assertEqual(d14.text, "lmk when i can conclude the session")
+
+        for safe_pref in ("proces", "accom"):
+            dp, dmp = _make_bilingual("us")
+            dmp.process_events(
+                _tap_keystrokes(dp, string_to_keystrokes(safe_pref, "us"), trailing_space=False)
+            )
+            self.assertFalse(dmp._try_idle_correction(now=dmp._last_key_time + 1.0))
+            self.assertEqual(dp.text, safe_pref)
+
+        # 3) #16a: 'find me these two sceens from ' must NOT turn 'sceens' into 'screens'
+        d16, dm16 = _make_bilingual("us")
+        for w in ("find", "me", "these", "two", "sceens", "from"):
+            dm16.process_events(
+                _tap_keystrokes(d16, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        self.assertEqual(d16.text, "find me these two sceens from ")
+
+        # 4) #24: 'no i want to be with toher ' & 'ijust want '
+        d24, dm24 = _make_bilingual("us")
+        for w in ("no", "i", "want", "to", "be", "with", "toher"):
+            dm24.process_events(
+                _tap_keystrokes(d24, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        self.assertEqual(d24.text, "no i want to be with other ")
+
+        d24b, dm24b = _make_bilingual("us")
+        for w in ("ijust", "want"):
+            dm24b.process_events(
+                _tap_keystrokes(d24b, string_to_keystrokes(w, "us"), trailing_space=True)
+            )
+        self.assertEqual(d24b.text, "i just want ")
+
+        # 5) #31: mid-word US->IL switch 'vthurbhv ' -> 'האירוניה '
+        d31, dm31 = _make_bilingual("us")
+        dm31.process_events(
+            _tap_keystrokes(d31, string_to_keystrokes("vthurbhv", "us"), trailing_space=True)
+        )
+        self.assertEqual(d31.text, "האירוניה ")
+        self.assertEqual(d31.layout, "il")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8287,6 +8287,101 @@ class TestDetector(unittest.TestCase):
             )
         )
 
+    def test_report_triage_dec18_evening_detector_and_safety(self) -> None:
+        """Reports #14-#31 (Dec 18 evening): US->IL short-token margin monotonicity,
+        omit vs swap-rival abstention, HE 8+ char swaps (standard + mash), EN 10+ char
+        OOV swap, and lowercase leading-'i' missing-space split with 0-FP safety."""
+        # 1) #19 (btho): short (<=4) low/med-zipf US->IL switch must abstain even at ctx>=1,
+        #    while suggest_minor_typo fixes 'btho' -> 'both' and real Hebrew still switches.
+        ks_btho = string_to_keystrokes("btho", "us")
+        for ctx_n in (0, 2, 4):
+            self.assertIsNone(
+                self.det.detect(ks_btho, "us", ["us", "il"], context_words=ctx_n),
+                f"Expected US->IL abstention for 'btho' at ctx={ctx_n}",
+            )
+        btho_fix = self.det.suggest_minor_typo(ks_btho, "us")
+        self.assertIsNotNone(btho_fix)
+        assert btho_fix is not None
+        self.assertEqual(btho_fix.to_text, "both")
+        for hw in ("שלום", "תודה", "בסדר"):
+            dec_hw = self.det.detect(string_to_keystrokes(hw, "il"), "us", ["us", "il"], context_words=2)
+            self.assertIsNotNone(dec_hw, f"Expected mid-sentence US->IL switch for {hw!r}")
+            assert dec_hw is not None
+            self.assertEqual(dec_hw.to_text, hw)
+
+        # 2) #16a (sceens): cands_omit must abstain when a stronger swap/repeat rival exists
+        #    ('scenes' z=4.58 vs 'screens' z=4.03), while unambiguous omissions still fix.
+        self.assertIsNone(self.det.suggest_minor_typo(string_to_keystrokes("sceens", "us"), "us"))
+        for om_in, om_exp in (
+            ("differnce", "difference"),
+            ("sesion", "session"),
+            ("automtically", "automatically"),
+        ):
+            res_om = self.det.suggest_minor_typo(string_to_keystrokes(om_in, "us"), "us")
+            self.assertIsNotNone(res_om, f"Expected omission fix for {om_in!r}")
+            assert res_om is not None
+            self.assertEqual(res_om.to_text, om_exp)
+
+        # 3) #31 & #18: Hebrew 8+ char OOV non-morphological swaps (standard + hardware mash)
+        he_ir = self.det.suggest_minor_typo(string_to_keystrokes("האיורניה", "il"), "il")
+        self.assertIsNotNone(he_ir)
+        assert he_ir is not None
+        self.assertEqual(he_ir.to_text, "האירוניה")
+
+        he_rel = self.det.suggest_minor_typo(
+            string_to_keystrokes("רולונטיים", "il"),
+            "il",
+            mash_pairs=((1, 2), (7, 8)),
+        )
+        self.assertIsNotNone(he_rel)
+        assert he_rel is not None
+        self.assertEqual(he_rel.to_text, "רלוונטיים")
+        # Negative safety: without mash_pairs 'רולונטיים' stays untouched; attested Hebrew
+        # and proclitic OOV forms stay untouched even with mash_pairs.
+        self.assertIsNone(self.det.suggest_minor_typo(string_to_keystrokes("רולונטיים", "il"), "il"))
+        for safe_he in ("התייבשות", "מתייבשים", "החציונית", "מהכשירים", "מהאמינים"):
+            self.assertIsNone(
+                self.det.suggest_minor_typo(
+                    string_to_keystrokes(safe_he, "il"),
+                    "il",
+                    mash_pairs=((0, 1), (4, 5)),
+                ),
+                f"False positive HE 8+ swap on {safe_he!r}",
+            )
+
+        # 4) #20a (supermacist): 10+ char lowercase strictly-OOV non-morph unique swap
+        sup_res = self.det.suggest_minor_typo(string_to_keystrokes("supermacist", "us"), "us")
+        self.assertIsNotNone(sup_res)
+        assert sup_res is not None
+        self.assertEqual(sup_res.to_text, "supremacist")
+        for safe_en10 in (
+            "Supermacist",
+            "microkernels",
+            "reimplements",
+            "precomputing",
+            "pseudocode",
+            "supercomputers",
+        ):
+            self.assertIsNone(
+                self.det.suggest_minor_typo(string_to_keystrokes(safe_en10, "us"), "us"),
+                f"False positive 10+ swap on {safe_en10!r}",
+            )
+
+        # 5) #24b (ijust): general lowercase leading-'i' missing-space split + safety
+        for merged_i, exp_i in (("ijust", "i just"), ("ilike", "i like"), ("iwork", "i work")):
+            ms_i = self.det.suggest_missing_space_typo(string_to_keystrokes(merged_i, "us"), "us")
+            self.assertIsNotNone(ms_i, f"Expected missing-space split for {merged_i!r}")
+            assert ms_i is not None
+            self.assertEqual(ms_i.to_text, exp_i)
+        for safe_i in (
+            "Ijust", "iWork", "iphone", "ipad", "icloud", "itunes",
+            "iget", "iput", "iset", "ioctl", "image", "index", "input", "issue", "israel",
+        ):
+            self.assertIsNone(
+                self.det.suggest_missing_space_typo(string_to_keystrokes(safe_i, "us"), "us"),
+                f"False positive leading-'i' split on {safe_i!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

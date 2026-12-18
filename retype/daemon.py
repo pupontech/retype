@@ -1091,14 +1091,23 @@ class RetypeDaemon:
                 )
                 if (
                     idle_pref_typo is not None
-                    and idle_pref_typo.kind == "insert"
-                    and idle_pref_typo.to_text
-                    and idle_pref_typo.to_text[-1].lower() == rendered[-1].lower()
-                    and decision.to_zipf < 4.8
-                    and idle_pref_typo.to_zipf >= 6.0
-                    and (idle_pref_typo.to_zipf - decision.to_zipf) >= 2.0
                     and not self._is_typo_blocked_by_user(
                         current_layout, idle_pref_typo.from_text, now_ts
+                    )
+                    and (
+                        (
+                            idle_pref_typo.kind in ("swap", "repeat", "rollover")
+                            and decision.to_zipf < 4.8
+                            and (idle_pref_typo.to_zipf - decision.to_zipf) >= 1.5
+                        )
+                        or (
+                            idle_pref_typo.kind == "insert"
+                            and idle_pref_typo.to_text
+                            and idle_pref_typo.to_text[-1].lower() == rendered[-1].lower()
+                            and decision.to_zipf < 4.8
+                            and idle_pref_typo.to_zipf >= 6.0
+                            and (idle_pref_typo.to_zipf - decision.to_zipf) >= 2.0
+                        )
                     )
                 ):
                     decision = None
@@ -1258,6 +1267,28 @@ class RetypeDaemon:
                 and typo.to_text[1:].lower() == rendered.lower()
                 and not self.detector.is_deep_prefix(keys, current_layout)
             )
+            # - 6+ char US lowercase doubled-letter omission with >=3 trailing chars already typed
+            #   past the doubled letter (e.g. 'sesion' -> 'session', 'acessible' -> 'accessible')
+            #   when not a known or deep prefix (0/126,124 proper-prefix collisions).
+            dbl_internal_omit_ok = False
+            if (
+                typo.kind == "omit"
+                and current_layout == "us"
+                and rendered.islower()
+                and rendered.isalpha()
+                and len(rendered) >= 6
+                and bool(typo.to_text)
+                and len(typo.to_text) == len(rendered) + 1
+                and typo.to_zipf >= 4.2
+                and not self.detector.is_deep_prefix(keys, current_layout)
+                and not self.detector.is_common_prefix(keys, current_layout)
+            ):
+                t_dbl = typo.to_text.lower()
+                if any(
+                    t_dbl[:i_d] + t_dbl[i_d + 1 :] == rendered and t_dbl[i_d] == t_dbl[i_d - 1]
+                    for i_d in range(1, len(rendered) - 2)
+                ):
+                    dbl_internal_omit_ok = True
             # - 10+ char US lowercase strictly-OOV deep-internal single-char omission (e.g.
             #   'autnomously' -> 'autonomously', 'simultaneosly' -> 'simultaneously') where
             #   >=3 trailing chars were typed past the missing letter, the CharGRU LM confirms
@@ -1307,6 +1338,7 @@ class RetypeDaemon:
                     typo.kind == "omit"
                     and not closed_punct
                     and not lead_omit_ok
+                    and not dbl_internal_omit_ok
                     and not deep_internal_omit_ok
                 )
                 or typo.to_zipf < min_idle_z
@@ -2266,7 +2298,7 @@ class RetypeDaemon:
                         cand_typo = self.detector.suggest_minor_typo(keys, current_layout)
                         if (
                             cand_typo is not None
-                            and cand_typo.kind in ("swap", "repeat")
+                            and cand_typo.kind in ("swap", "repeat", "rollover")
                             and not self._is_typo_blocked_by_user(
                                 current_layout, cand_typo.from_text, now
                             )
@@ -2306,7 +2338,7 @@ class RetypeDaemon:
             ):
                 sw_z = decision.to_zipf
                 tp_z = cand_typo.to_zipf
-                if cand_typo.kind in ("swap", "repeat") and (
+                if cand_typo.kind in ("swap", "repeat", "rollover") and (
                     (sw_z < 4.0 and (tp_z - sw_z) >= 1.8)
                     or (context_words >= 1 and sw_z < 4.8 and (tp_z - sw_z) >= 1.5)
                 ):
@@ -3029,8 +3061,8 @@ class RetypeDaemon:
             msg, timeout_ms = item
             try:
                 self._send_notification(msg, timeout_ms=timeout_ms)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Desktop notification failed: %s", exc)
 
     def _send_linux_dbus_notification(self, message: str, *, timeout_ms: int = 1500) -> bool:
         """Send a transient, in-place-replacing Freedesktop D-Bus notification on Linux
@@ -3078,7 +3110,8 @@ class RetypeDaemon:
             )
             self._notify_id = int(res.unpack()[0])
             return True
-        except Exception:
+        except Exception as exc:
+            log.warning("D-Bus notification failed (falling back to notify-send): %s", exc)
             self._notify_bus = None
             self._notify_id = 0
             return False
