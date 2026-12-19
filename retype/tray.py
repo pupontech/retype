@@ -156,6 +156,8 @@ class TrayController:
         request_quit: Callable[[], None],
         set_autostart: Optional[Callable[[bool], Any]] = None,
         open_accessibility_settings: Optional[Callable[[], None]] = None,
+        set_report_hotkey: Optional[Callable[[str], None]] = None,
+        set_auto_report_on_edit: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self.get_state = get_state
         self.set_enabled = set_enabled
@@ -164,6 +166,12 @@ class TrayController:
         self.request_quit = request_quit
         self.set_autostart = set_autostart
         self.open_accessibility_settings = open_accessibility_settings
+        self.set_report_hotkey = set_report_hotkey
+        self.set_auto_report_on_edit = set_auto_report_on_edit
+
+
+def _has_report_settings(ctrl: TrayController) -> bool:
+    return ctrl.set_report_hotkey is not None or ctrl.set_auto_report_on_edit is not None
 
 
 class BaseTray:
@@ -287,6 +295,7 @@ _ID_SEP2 = 6
 _ID_QUIT = 7
 _ID_AUTOSTART = 8
 _ID_OPEN_ACCESSIBILITY = 9
+_ID_REPORT_SETTINGS = 10
 _ID_HOTKEY_BASE = 100  # 100 + index in TOGGLE_HOTKEY_OPTIONS
 
 
@@ -304,6 +313,8 @@ class LinuxStatusNotifierTray(BaseTray):
         self._sni_reg_id = 0
         self._menu_reg_id = 0
         self._revision = 1
+        self._report_dialog_lock = threading.Lock()
+        self._report_dialog_open = False
         self._icons_active = [
             (sz, sz, _rgba_to_argb_network(_render_icon_rgba(True, sz)))
             for sz in _LINUX_ICON_SIZES
@@ -439,6 +450,10 @@ class LinuxStatusNotifierTray(BaseTray):
                 "toggle-state": GLib.Variant("i", 1 if st.get("autostart_enabled", False) else 0),
                 "enabled": GLib.Variant("b", True),
             },
+            _ID_REPORT_SETTINGS: {
+                "label": GLib.Variant("s", "Issue Reporting…"),
+                "enabled": GLib.Variant("b", True),
+            },
             _ID_SEP2: {"type": GLib.Variant("s", "separator")},
             _ID_QUIT: {
                 "label": GLib.Variant("s", "Quit retype"),
@@ -471,6 +486,8 @@ class LinuxStatusNotifierTray(BaseTray):
                 ]
                 if self._ctrl.set_autostart is not None and st.get("autostart_supported"):
                     child_ids.append(_ID_AUTOSTART)
+                if _has_report_settings(self._ctrl):
+                    child_ids.append(_ID_REPORT_SETTINGS)
                 child_ids.extend([_ID_SEP2, _ID_QUIT])
                 children = [
                     GLib.Variant("(ia{sv}av)", self._build_layout_variant(cid, next_depth, items))
@@ -543,12 +560,48 @@ class LinuxStatusNotifierTray(BaseTray):
         elif item_id == _ID_AUTOSTART and self._ctrl.set_autostart is not None:
             self._ctrl.set_autostart(not bool(st.get("autostart_enabled", False)))
             self.refresh()
+        elif item_id == _ID_REPORT_SETTINGS and _has_report_settings(self._ctrl):
+            self._open_report_dialog_async()
         elif item_id == _ID_QUIT:
             self._ctrl.request_quit()
         elif _ID_HOTKEY_BASE <= item_id < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):
             hk_id = TOGGLE_HOTKEY_OPTIONS[item_id - _ID_HOTKEY_BASE][0]
             self._ctrl.set_toggle_hotkey(hk_id)
             self.refresh()
+
+    def _open_report_dialog_async(self) -> None:
+        with self._report_dialog_lock:
+            if self._report_dialog_open:
+                return
+            self._report_dialog_open = True
+
+        def _run() -> None:
+            try:
+                from .report_dialog import (
+                    apply_report_settings_choice,
+                    report_hotkey_display_label,
+                    show_linux_report_dialog,
+                )
+
+                st = self._ctrl.get_state()
+                hk = str(st.get("report_hotkey", "double_rctrl") or "double_rctrl")
+                manual_enabled = hk != "none"
+                auto_enabled = bool(st.get("auto_report_on_edit", False))
+                choice = show_linux_report_dialog(
+                    manual_enabled,
+                    auto_enabled,
+                    report_hotkey_display_label(hk),
+                )
+                if choice is not None:
+                    apply_report_settings_choice(self._ctrl, st, choice[0], choice[1])
+                    self.refresh()
+            except Exception as exc:
+                log.debug("Issue Reporting dialog failed: %s", exc)
+            finally:
+                with self._report_dialog_lock:
+                    self._report_dialog_open = False
+
+        threading.Thread(target=_run, daemon=True, name="retype-report-dialog").start()
 
     def _on_menu_call(self, _conn, _sender, _path, _iface, method, params, inv):
         GLib = self._GLib
@@ -791,6 +844,8 @@ class MacMenuBarTray(BaseTray):
 
                 if self._ctrl.set_autostart is not None and initial_state.get("autostart_supported"):
                     add_item(_ID_AUTOSTART, "Start at Login", menu)
+                if _has_report_settings(self._ctrl):
+                    add_item(_ID_REPORT_SETTINGS, "Issue Reporting…", menu)
 
                 add_sep(menu)
                 add_item(_ID_QUIT, "Quit retype", menu)
@@ -818,6 +873,25 @@ class MacMenuBarTray(BaseTray):
         elif tag == _ID_AUTOSTART and self._ctrl.set_autostart is not None:
             self._ctrl.set_autostart(not bool(st.get("autostart_enabled", False)))
             self.refresh()
+        elif tag == _ID_REPORT_SETTINGS and _has_report_settings(self._ctrl):
+            try:
+                from .report_dialog import (
+                    apply_report_settings_choice,
+                    report_hotkey_display_label,
+                    show_macos_report_dialog,
+                )
+
+                hk = str(st.get("report_hotkey", "double_rctrl") or "double_rctrl")
+                choice = show_macos_report_dialog(
+                    hk != "none",
+                    bool(st.get("auto_report_on_edit", False)),
+                    report_hotkey_display_label(hk),
+                )
+                if choice is not None:
+                    apply_report_settings_choice(self._ctrl, st, choice[0], choice[1])
+                    self.refresh()
+            except Exception as exc:
+                log.debug("macOS Issue Reporting dialog failed: %s", exc)
         elif tag == _ID_QUIT:
             self._ctrl.request_quit()
         elif _ID_HOTKEY_BASE <= tag < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):
@@ -1131,6 +1205,13 @@ class WindowsSystemTray(BaseTray):
                             _ID_AUTOSTART,
                             "Start at Login",
                         )
+                    if _has_report_settings(self._ctrl):
+                        user32.AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            _ID_REPORT_SETTINGS,
+                            "Issue Reporting…",
+                        )
                     user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                     user32.AppendMenuW(hmenu, MF_STRING, _ID_QUIT, "Quit retype")
 
@@ -1152,6 +1233,29 @@ class WindowsSystemTray(BaseTray):
                     elif cmd == _ID_AUTOSTART and self._ctrl.set_autostart is not None:
                         self._ctrl.set_autostart(not bool(st.get("autostart_enabled", False)))
                         update_nid(hwnd, NIM_MODIFY)
+                    elif cmd == _ID_REPORT_SETTINGS and _has_report_settings(self._ctrl):
+                        def _open_win_dialog() -> None:
+                            try:
+                                from .report_dialog import (
+                                    apply_report_settings_choice,
+                                    report_hotkey_display_label,
+                                    show_windows_report_dialog,
+                                )
+
+                                cur_st = self._ctrl.get_state()
+                                hk = str(cur_st.get("report_hotkey", "double_rctrl") or "double_rctrl")
+                                choice = show_windows_report_dialog(
+                                    hk != "none",
+                                    bool(cur_st.get("auto_report_on_edit", False)),
+                                    report_hotkey_display_label(hk),
+                                )
+                                if choice is not None:
+                                    apply_report_settings_choice(self._ctrl, cur_st, choice[0], choice[1])
+                                    self.refresh()
+                            except Exception as exc:
+                                log.debug("Windows Issue Reporting dialog failed: %s", exc)
+
+                        threading.Thread(target=_open_win_dialog, daemon=True).start()
                     elif cmd == _ID_QUIT:
                         self._ctrl.request_quit()
                     elif _ID_HOTKEY_BASE <= cmd < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):

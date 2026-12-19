@@ -3271,6 +3271,7 @@ class RetypeDaemon:
         if self._owns_vkbd:
             self.config.save()
         log.info("Report hotkey set to %s (%s)", hotkey_id, toggle_hotkey_label(hotkey_id))
+        self._refresh_tray()
 
     def set_auto_report_on_edit(self, enabled: bool) -> None:
         self.config.auto_report_on_edit = bool(enabled)
@@ -3281,6 +3282,7 @@ class RetypeDaemon:
             "Auto-report on arrow-key edit %s",
             "ENABLED" if self.config.auto_report_on_edit else "DISABLED",
         )
+        self._refresh_tray()
 
     def set_report_toast(self, enabled: bool) -> None:
         self.config.report_toast = bool(enabled)
@@ -3290,6 +3292,7 @@ class RetypeDaemon:
             "Manual report toast %s",
             "ENABLED" if self.config.report_toast else "DISABLED",
         )
+        self._refresh_tray()
 
     def set_auto_report_toast(self, enabled: bool) -> None:
         self.config.auto_report_toast = bool(enabled)
@@ -3299,6 +3302,7 @@ class RetypeDaemon:
             "Auto-report toast %s",
             "ENABLED" if self.config.auto_report_toast else "DISABLED",
         )
+        self._refresh_tray()
 
     def _reset_auto_report_state(self) -> None:
         self._edit_report_armed_at = 0.0
@@ -4338,6 +4342,8 @@ class RetypeDaemon:
                 "enabled": self.enabled,
                 "minor_typo_correction": self.config.minor_typo_correction,
                 "toggle_hotkey": self.config.toggle_hotkey,
+                "report_hotkey": self.config.report_hotkey,
+                "auto_report_on_edit": self.config.auto_report_on_edit,
                 "layout": self.layout_mgr.get_current_layout(),
                 "switch_count": self._switch_count,
                 "autostart_supported": is_autostart_supported(),
@@ -4348,6 +4354,8 @@ class RetypeDaemon:
             set_toggle_hotkey=self.set_toggle_hotkey,
             request_quit=self.request_quit,
             set_autostart=lambda v: set_autostart(v),
+            set_report_hotkey=self.set_report_hotkey,
+            set_auto_report_on_edit=self.set_auto_report_on_edit,
         )
         tray = create_tray(ctrl)
         if tray.start():

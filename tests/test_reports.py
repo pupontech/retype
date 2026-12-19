@@ -560,5 +560,97 @@ class TestIssueReporting(unittest.TestCase):
             self.assertIn("(auto)", notifications[-1])
 
 
+class TestTrayReportDialog(unittest.TestCase):
+    def test_apply_report_settings_choice_preserves_custom_hotkey(self):
+        from retype.report_dialog import apply_report_settings_choice
+        from retype.tray import TrayController
+
+        calls = []
+        ctrl = TrayController(
+            get_state=lambda: {},
+            set_enabled=lambda _v: None,
+            set_minor_typo_correction=lambda _v: None,
+            set_toggle_hotkey=lambda _v: None,
+            request_quit=lambda: None,
+            set_report_hotkey=lambda hk: calls.append(("hk", hk)),
+            set_auto_report_on_edit=lambda v: calls.append(("auto", v)),
+        )
+
+        # Custom hotkey is preserved when manual remains enabled
+        apply_report_settings_choice(
+            ctrl,
+            {"report_hotkey": "double_lctrl", "auto_report_on_edit": False},
+            manual_enabled=True,
+            auto_enabled=True,
+        )
+        self.assertEqual(calls, [("auto", True)])
+
+        calls.clear()
+        # Disabling manual sets report_hotkey to "none"
+        apply_report_settings_choice(
+            ctrl,
+            {"report_hotkey": "double_lctrl", "auto_report_on_edit": True},
+            manual_enabled=False,
+            auto_enabled=True,
+        )
+        self.assertEqual(calls, [("hk", "none"), ("auto", True)])
+
+        calls.clear()
+        # Re-enabling manual from "none" restores "double_rctrl"
+        apply_report_settings_choice(
+            ctrl,
+            {"report_hotkey": "none", "auto_report_on_edit": True},
+            manual_enabled=True,
+            auto_enabled=False,
+        )
+        self.assertEqual(calls, [("hk", "double_rctrl"), ("auto", False)])
+
+    def test_linux_tray_menu_includes_issue_reporting_only_when_wired(self):
+        from gi.repository import GLib
+        from retype.tray import (
+            _ID_REPORT_SETTINGS,
+            _ID_ROOT,
+            LinuxStatusNotifierTray,
+            TrayController,
+        )
+
+        def _make_tray(with_report: bool) -> LinuxStatusNotifierTray:
+            ctrl = TrayController(
+                get_state=lambda: {
+                    "enabled": True,
+                    "minor_typo_correction": True,
+                    "toggle_hotkey": "double_rshift",
+                    "report_hotkey": "double_rctrl",
+                    "auto_report_on_edit": False,
+                    "layout": "us",
+                    "autostart_supported": False,
+                    "autostart_enabled": False,
+                },
+                set_enabled=lambda _v: None,
+                set_minor_typo_correction=lambda _v: None,
+                set_toggle_hotkey=lambda _v: None,
+                request_quit=lambda: None,
+                set_report_hotkey=(lambda _hk: None) if with_report else None,
+                set_auto_report_on_edit=(lambda _v: None) if with_report else None,
+            )
+            tray = LinuxStatusNotifierTray(ctrl)
+            tray._GLib = GLib
+            return tray
+
+        tray_with = _make_tray(True)
+        items = tray_with._menu_items_dict()
+        self.assertIn(_ID_REPORT_SETTINGS, items)
+        self.assertEqual(items[_ID_REPORT_SETTINGS]["label"].unpack(), "Issue Reporting…")
+        _, _, children = tray_with._build_layout_variant(_ID_ROOT, 1, items)
+        child_ids = [c.unpack()[0] for c in children]
+        self.assertIn(_ID_REPORT_SETTINGS, child_ids)
+
+        tray_without = _make_tray(False)
+        items_without = tray_without._menu_items_dict()
+        _, _, children_without = tray_without._build_layout_variant(_ID_ROOT, 1, items_without)
+        child_ids_without = [c.unpack()[0] for c in children_without]
+        self.assertNotIn(_ID_REPORT_SETTINGS, child_ids_without)
+
+
 if __name__ == "__main__":
     unittest.main()

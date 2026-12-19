@@ -189,5 +189,47 @@ class TestCliUpdate(unittest.TestCase):
             self.assertIn("not running from a git checkout", err)
 
 
+class TestCliUx(unittest.TestCase):
+    def _invoke(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(cli.sys, "stdout", out), mock.patch.object(cli.sys, "stderr", err):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_no_args_prints_help_and_exits_zero(self):
+        rc, out, err = self._invoke([])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("usage: retype", out)
+        self.assertIn("<command>", out)
+
+    def test_help_command_and_topic(self):
+        rc, out, err = self._invoke(["help"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("usage: retype", out)
+
+        rc2, out2, err2 = self._invoke(["help", "status"])
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("usage: retype status", out2)
+
+    def test_activate_enable_disable_aliases_and_not_running_hint(self):
+        with mock.patch.object(cli, "_send_ipc", return_value={"enabled": True}) as m_ipc:
+            rc, out, _ = self._invoke(["activate"])
+            self.assertEqual(rc, 0)
+            self.assertIn("ACTIVE", out)
+            m_ipc.assert_called_once_with("resume")
+
+        with mock.patch.object(cli, "_send_ipc", return_value={"enabled": False}) as m_ipc:
+            rc, out, _ = self._invoke(["disable"])
+            self.assertEqual(rc, 0)
+            self.assertIn("PAUSED", out)
+            m_ipc.assert_called_once_with("pause")
+
+        with mock.patch.object(cli, "_send_ipc", return_value=None):
+            rc, _, err = self._invoke(["toggle"])
+            self.assertEqual(rc, 1)
+            self.assertIn("retype start", err)
+
+
 if __name__ == "__main__":
     unittest.main()

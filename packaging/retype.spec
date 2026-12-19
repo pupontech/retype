@@ -57,6 +57,7 @@ hiddenimports = [
     "retype.autostart",
     "retype.paths",
     "retype.tray",
+    "retype.report_dialog",
     "retype.platform_factory",
 ]
 if is_mac:

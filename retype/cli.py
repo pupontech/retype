@@ -155,7 +155,11 @@ def _cmd_status(_args: argparse.Namespace) -> int:
 def _cmd_ipc(cmd: str) -> int:
     resp = _send_ipc(cmd)
     if resp is None:
-        print("retype daemon is not running.", file=sys.stderr)
+        print(
+            "retype daemon is not running.\n"
+            "Start with: retype start   (or run in foreground: retype run -v)",
+            file=sys.stderr,
+        )
         return 1
     state = "ACTIVE" if resp["enabled"] else "PAUSED"
     print(f"retype: {state}")
@@ -545,7 +549,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+
+    p_help = sub.add_parser("help", help="Show help for retype or a specific command")
+    p_help.add_argument("topic", nargs="?", help="Command name to show help for")
 
     p_run = sub.add_parser("run", help="Run the daemon in the foreground")
     p_run.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
@@ -558,8 +565,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     sub.add_parser("status", help="Show running daemon status and recent switches")
     sub.add_parser("toggle", help="Pause or resume auto-switching")
-    sub.add_parser("pause", help="Pause auto-switching")
-    sub.add_parser("resume", help="Resume auto-switching")
+    sub.add_parser("pause", aliases=["disable"], help="Pause auto-switching")
+    sub.add_parser("resume", aliases=["activate", "enable"], help="Resume auto-switching")
     sub.add_parser("reload", help="Reload config and custom word lists")
 
     p_typos = sub.add_parser("typos", help="Enable or disable minor single-char typo fixes (opt-out)")
@@ -623,14 +630,29 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     cmd = args.command
+    if cmd is None:
+        parser.print_help()
+        return 0
+    if cmd == "help":
+        topic = getattr(args, "topic", None)
+        if topic:
+            if topic in sub.choices:
+                sub.choices[topic].print_help()
+                return 0
+            print(f"Unknown command: {topic}", file=sys.stderr)
+            parser.print_help(sys.stderr)
+            return 2
+        parser.print_help()
+        return 0
     if cmd == "run":
         return _cmd_run(args)
     if cmd == "test":
         return _cmd_test(args)
     if cmd == "status":
         return _cmd_status(args)
-    if cmd in ("toggle", "pause", "resume", "reload"):
-        return _cmd_ipc(cmd)
+    if cmd in ("toggle", "pause", "disable", "resume", "activate", "enable", "reload"):
+        ipc_cmd = {"disable": "pause", "activate": "resume", "enable": "resume"}.get(cmd, cmd)
+        return _cmd_ipc(ipc_cmd)
     if cmd == "typos":
         return _cmd_typos(args)
     if cmd == "hotkey":
