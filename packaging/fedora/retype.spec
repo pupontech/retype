@@ -18,6 +18,7 @@ Requires:       glib2
 Requires:       gtk4
 Requires:       gtk4-layer-shell
 Requires:       adwaita-icon-theme
+Requires:       gnome-shell-extension-appindicator
 Requires:       systemd
 Requires:       udev
 Requires(post):  udev
@@ -92,6 +93,34 @@ if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
             XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
             DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
             /usr/bin/systemctl --user restart retype.service retype-ui.service >/dev/null 2>&1 || :
+
+        # GNOME needs the AppIndicator extension to display StatusNotifier tray icons.
+        # Enable it for this user (it takes effect on next login if the shell has not
+        # scanned the newly installed extension yet).
+        if [ -x /usr/bin/gsettings ] && [ -f /usr/share/glib-2.0/schemas/org.gnome.shell.gschema.xml ]; then
+            CUR_EXT="$(/usr/sbin/runuser -u "$TARGET_USER" -- env \
+                XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+                /usr/bin/gsettings get org.gnome.shell enabled-extensions 2>/dev/null || :)"
+            NEW_EXT=""
+            case "$CUR_EXT" in
+                *appindicatorsupport@rgcjonas.gmail.com*) ;;
+                ""|"[]"|"@as []") NEW_EXT="['appindicatorsupport@rgcjonas.gmail.com']" ;;
+                *) NEW_EXT="${CUR_EXT%]}, 'appindicatorsupport@rgcjonas.gmail.com']" ;;
+            esac
+            if [ -n "$NEW_EXT" ]; then
+                /usr/sbin/runuser -u "$TARGET_USER" -- env \
+                    XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+                    /usr/bin/gsettings set org.gnome.shell enabled-extensions "$NEW_EXT" >/dev/null 2>&1 || :
+            fi
+            if [ -x /usr/bin/gnome-extensions ]; then
+                /usr/sbin/runuser -u "$TARGET_USER" -- env \
+                    XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+                    /usr/bin/gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com >/dev/null 2>&1 || :
+            fi
+        fi
     fi
 fi
 

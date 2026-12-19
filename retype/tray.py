@@ -13,15 +13,62 @@ import os
 import struct
 import sys
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import TOGGLE_HOTKEY_OPTIONS, toggle_hotkey_label
+from .ui_theme import format_count, kind_label
 
 log = logging.getLogger("retype.tray")
 
 _LINUX_ICON_SIZES = (16, 24, 32, 48)
+_TRAY_FLASH_S = 3.0
 _MAC_TRAY_INSTANCES: Dict[int, "MacMenuBarTray"] = {}
 _MAC_TRAY_ACTION_IMP: Any = None
+
+
+def _truncate(text: str, limit: int = 18) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def tray_status_label(state: dict) -> str:
+    """Menu header line: state, layout and all-time correction count."""
+    enabled = bool(state.get("enabled", True))
+    layout = str(state.get("layout") or "?")
+    label = f"retype — {'Active' if enabled else 'Paused'} ({layout})"
+    if "correction_count" in state:
+        label += f" · {format_count(state.get('correction_count'))} fixed"
+    return label
+
+
+def tray_last_fix_label(state: dict) -> str:
+    """Second menu line: the most recent correction, if any."""
+    event = state.get("last_correction")
+    if not isinstance(event, dict) or not event:
+        return "No corrections yet this session"
+    old = _truncate(str(event.get("from_text") or ""))
+    new = _truncate(str(event.get("to_text") or ""))
+    kind = kind_label(str(event.get("kind") or "typo"))
+    when = str(event.get("time") or "")
+    label = f"Last fix: {old} → {new} · {kind}"
+    if when:
+        label += f" · {when}"
+    return label
+
+
+def tray_tooltip_text(state: dict) -> Tuple[str, str]:
+    """Title and description for the StatusNotifierItem tooltip."""
+    enabled = bool(state.get("enabled", True))
+    parts = ["Active" if enabled else "Paused"]
+    layout = str(state.get("layout") or "")
+    if layout:
+        parts.append(layout)
+    if "correction_count" in state:
+        parts.append(f"{format_count(state.get('correction_count'))} fixed")
+    description = " · ".join(parts)
+    if isinstance(state.get("last_correction"), dict) and state["last_correction"]:
+        description += "\n" + tray_last_fix_label(state)
+    return "retype", description
 
 
 def _dist_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -59,12 +106,13 @@ def _blend_gray_over(
     return (out_l, out_a)
 
 
-def _render_icon_rgba(active: bool, size: int = 24) -> bytearray:
+def _render_icon_rgba(active: bool, size: int = 24, badge: bool = False) -> bytearray:
     """Render a crisp, minimal white/black swap-arrows ('⇄') RGBA icon in pure Python.
 
     Active: clean white opposite swap arrows with a subtle black keyline so it reads
             natively on dark toolbars and stays legible on light panels.
-    Paused: dimmed swap arrows with a crisp diagonal slash ('\\')."""
+    Paused: dimmed swap arrows with a crisp diagonal slash ('\\').
+    Badge:  adds a small orange notification dot (top-right) right after a fix."""
     buf = bytearray(size * size * 4)
     px = 1.0 / size
     aa = 1.15 * px
@@ -122,13 +170,41 @@ def _render_icon_rgba(active: bool, size: int = 24) -> bytearray:
                 if a_sf > 0.0:
                     sample = _blend_gray_over(sample, 255.0, a_sf)
 
-            luma = min(255, int(round(sample[0])))
-            alpha = min(255, int(round(sample[1] * 255.0)))
+            luma = sample[0] / 255.0
+            ga = sample[1]
+            r = g = b = luma
+            a = ga
+            if badge:
+                cx, cy = 0.79, 0.21
+                d_badge = math.hypot(ux - cx, uy - cy)
+                r_inner = 0.145
+                ring = 0.032
+                a_ring = _sdf_coverage(d_badge - (r_inner + ring), aa) * 0.95
+                if a_ring > 0.0:
+                    sa = a_ring
+                    out_a = sa + a * (1.0 - sa)
+                    if out_a > 1e-6:
+                        rr, rg, rb = 0.07, 0.06, 0.05
+                        r = (rr * sa + r * a * (1.0 - sa)) / out_a
+                        g = (rg * sa + g * a * (1.0 - sa)) / out_a
+                        b = (rb * sa + b * a * (1.0 - sa)) / out_a
+                        a = out_a
+                a_dot = _sdf_coverage(d_badge - r_inner, aa)
+                if a_dot > 0.0:
+                    sa = a_dot
+                    out_a = sa + a * (1.0 - sa)
+                    if out_a > 1e-6:
+                        # Cotabby orange accent (#DD6528)
+                        sr, sg, sb = 221.0 / 255.0, 101.0 / 255.0, 40.0 / 255.0
+                        r = (sr * sa + r * a * (1.0 - sa)) / out_a
+                        g = (sg * sa + g * a * (1.0 - sa)) / out_a
+                        b = (sb * sa + b * a * (1.0 - sa)) / out_a
+                        a = out_a
             off = row_off + x * 4
-            buf[off] = luma
-            buf[off + 1] = luma
-            buf[off + 2] = luma
-            buf[off + 3] = alpha
+            buf[off] = min(255, int(round(r * 255.0)))
+            buf[off + 1] = min(255, int(round(g * 255.0)))
+            buf[off + 2] = min(255, int(round(b * 255.0)))
+            buf[off + 3] = min(255, int(round(a * 255.0)))
 
     return buf
 
@@ -290,6 +366,7 @@ _ID_QUIT = 7
 _ID_AUTOSTART = 8
 _ID_OPEN_ACCESSIBILITY = 9
 _ID_OPEN_DASHBOARD = 10
+_ID_LAST_FIX = 11
 _ID_HOTKEY_BASE = 100  # 100 + index in TOGGLE_HOTKEY_OPTIONS
 
 
@@ -311,12 +388,17 @@ class LinuxStatusNotifierTray(BaseTray):
             (sz, sz, _rgba_to_argb_network(_render_icon_rgba(True, sz)))
             for sz in _LINUX_ICON_SIZES
         ]
+        self._icons_active_badge = [
+            (sz, sz, _rgba_to_argb_network(_render_icon_rgba(True, sz, badge=True)))
+            for sz in _LINUX_ICON_SIZES
+        ]
         self._icons_paused = [
             (sz, sz, _rgba_to_argb_network(_render_icon_rgba(False, sz)))
             for sz in _LINUX_ICON_SIZES
         ]
         self._GLib = None
         self._Gio = None
+        self._badge_timer_id = 0
 
     def start(self) -> bool:
         if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -411,13 +493,19 @@ class LinuxStatusNotifierTray(BaseTray):
         hotkey = str(st.get("toggle_hotkey", "double_rshift"))
         layout = str(st.get("layout") or "?")
 
-        status_label = f"retype — {'Active' if enabled else 'Paused'} ({layout})"
+        status_label = tray_status_label({"enabled": enabled, "layout": layout, **(
+            {"correction_count": st["correction_count"]} if "correction_count" in st else {}
+        )})
         toggle_label = "Pause retype" if enabled else "Resume retype"
 
         items: Dict[int, Dict[str, Any]] = {
             _ID_ROOT: {"children-display": GLib.Variant("s", "submenu")},
             _ID_STATUS: {
                 "label": GLib.Variant("s", status_label),
+                "enabled": GLib.Variant("b", False),
+            },
+            _ID_LAST_FIX: {
+                "label": GLib.Variant("s", tray_last_fix_label(st)),
                 "enabled": GLib.Variant("b", False),
             },
             _ID_OPEN_DASHBOARD: {
@@ -469,7 +557,7 @@ class LinuxStatusNotifierTray(BaseTray):
             next_depth = depth - 1 if depth > 0 else -1
             if item_id == _ID_ROOT:
                 st = self._ctrl.get_state()
-                child_ids = [_ID_STATUS]
+                child_ids = [_ID_STATUS, _ID_LAST_FIX]
                 if self._ctrl.open_dashboard is not None:
                     child_ids.append(_ID_OPEN_DASHBOARD)
                 child_ids.extend([
@@ -505,6 +593,8 @@ class LinuxStatusNotifierTray(BaseTray):
         if prop_name == "Id":
             return GLib.Variant("s", "retype")
         if prop_name == "Title":
+            if "correction_count" in st:
+                return GLib.Variant("s", f"retype — {format_count(st.get('correction_count'))} fixed")
             return GLib.Variant("s", "retype")
         if prop_name == "Status":
             return GLib.Variant("s", "Active")
@@ -513,15 +603,20 @@ class LinuxStatusNotifierTray(BaseTray):
         if prop_name in ("IconName", "AttentionIconName", "OverlayIconName"):
             return GLib.Variant("s", "")
         if prop_name == "IconPixmap":
-            pixmaps = self._icons_active if enabled else self._icons_paused
+            if not enabled:
+                pixmaps = self._icons_paused
+            else:
+                last_at = float(st.get("last_correction_at") or 0.0)
+                flashing = last_at > 0.0 and (time.monotonic() - last_at) < _TRAY_FLASH_S
+                pixmaps = self._icons_active_badge if flashing else self._icons_active
             return GLib.Variant("a(iiay)", pixmaps)
         if prop_name == "Menu":
             return GLib.Variant("o", "/MenuBar")
         if prop_name == "ItemIsMenu":
             return GLib.Variant("b", True)
         if prop_name == "ToolTip":
-            sub = f"{'Active' if enabled else 'Paused'} · {toggle_hotkey_label(hotkey)}"
-            return GLib.Variant("(sa(iiay)ss)", ("", [], "retype", sub))
+            title, description = tray_tooltip_text(st)
+            return GLib.Variant("(sa(iiay)ss)", ("", [], title, description))
         return None
 
     def _on_sni_call(self, _conn, _sender, _path, _iface, method, _params, inv):
@@ -619,9 +714,26 @@ class LinuxStatusNotifierTray(BaseTray):
                 )
             except Exception:
                 pass
+            try:
+                st = self._ctrl.get_state()
+                last_at = float(st.get("last_correction_at") or 0.0)
+                remaining = _TRAY_FLASH_S - (time.monotonic() - last_at) if last_at > 0.0 else 0.0
+                if remaining > 0.0:
+                    if self._badge_timer_id:
+                        self._GLib.source_remove(self._badge_timer_id)
+                    self._badge_timer_id = self._GLib.timeout_add(
+                        int(remaining * 1000.0) + 40, self._on_badge_timeout
+                    )
+            except Exception:
+                pass
             return False
 
         self._GLib.idle_add(_emit)
+
+    def _on_badge_timeout(self) -> bool:
+        self._badge_timer_id = 0
+        self.refresh()
+        return False
 
     def stop(self) -> None:
         if self._GLib is None:
@@ -629,6 +741,9 @@ class LinuxStatusNotifierTray(BaseTray):
 
         def _shutdown() -> bool:
             try:
+                if self._badge_timer_id:
+                    self._GLib.source_remove(self._badge_timer_id)
+                    self._badge_timer_id = 0
                 if self._watch_id:
                     self._Gio.bus_unwatch_name(self._watch_id)
                     self._watch_id = 0

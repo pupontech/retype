@@ -11,7 +11,15 @@ from retype import ui
 from retype.config import Config, UsageState
 from retype.daemon import RetypeDaemon
 from retype.ipc import send_ipc
-from retype.tray import LinuxStatusNotifierTray, TrayController, _ID_OPEN_DASHBOARD
+from retype.tray import (
+    LinuxStatusNotifierTray,
+    TrayController,
+    _ID_OPEN_DASHBOARD,
+    _render_icon_rgba,
+    tray_last_fix_label,
+    tray_status_label,
+    tray_tooltip_text,
+)
 from retype.ui_theme import (
     DARK_PALETTE,
     LIGHT_PALETTE,
@@ -232,6 +240,82 @@ class TestTrayDashboardEntry(unittest.TestCase):
         self.assertIsNone(plain.open_dashboard)
 
 
+class TestLiveTray(unittest.TestCase):
+    def test_status_and_last_fix_labels(self) -> None:
+        state = {
+            "enabled": True,
+            "layout": "us",
+            "correction_count": 1284,
+            "last_correction": {
+                "kind": "typo",
+                "from_text": "teh",
+                "to_text": "the",
+                "time": "14:32:08",
+            },
+        }
+        self.assertEqual(tray_status_label(state), "retype — Active (us) · 1,284 fixed")
+        self.assertEqual(tray_last_fix_label(state), "Last fix: teh → the · Typo · 14:32:08")
+        title, desc = tray_tooltip_text(state)
+        self.assertEqual(title, "retype")
+        self.assertEqual(desc, "Active · us · 1,284 fixed\nLast fix: teh → the · Typo · 14:32:08")
+
+        paused = {"enabled": False, "layout": "il", "correction_count": 0}
+        self.assertEqual(tray_status_label(paused), "retype — Paused (il) · 0 fixed")
+        self.assertEqual(tray_last_fix_label(paused), "No corrections yet this session")
+        self.assertEqual(tray_tooltip_text(paused), ("retype", "Paused · il · 0 fixed"))
+
+        long_state = {
+            "enabled": True,
+            "layout": "us",
+            "correction_count": 2,
+            "last_correction": {
+                "kind": "layout",
+                "from_text": "thisisaverylongmissspelledword",
+                "to_text": "short",
+                "time": "09:00:00",
+            },
+        }
+        label = tray_last_fix_label(long_state)
+        self.assertIn("…", label)
+        self.assertIn("Layout", label)
+
+    def test_badge_icon_adds_orange_dot_only_when_requested(self) -> None:
+        plain = _render_icon_rgba(True, 24)
+        badge = _render_icon_rgba(True, 24, badge=True)
+        self.assertEqual(len(plain), 24 * 24 * 4)
+        self.assertEqual(len(badge), 24 * 24 * 4)
+        self.assertNotEqual(bytes(plain), bytes(badge))
+        orange = 0
+        for i in range(0, len(badge), 4):
+            r, g, b, a = badge[i], badge[i + 1], badge[i + 2], badge[i + 3]
+            if a > 100 and r > 170 and 60 < g < 150 and b < 90:
+                orange += 1
+        self.assertGreater(orange, 0)
+        # Paused icon still renders with its slash and no orange dot.
+        paused = _render_icon_rgba(False, 24)
+        self.assertNotEqual(bytes(paused), bytes(plain))
+
+    def test_record_correction_flashes_tray_and_sets_last_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            daemon = _make_daemon(tmpdir)
+
+            class _FakeTray:
+                def __init__(self) -> None:
+                    self.refreshes = 0
+
+                def refresh(self) -> None:
+                    self.refreshes += 1
+
+            tray = _FakeTray()
+            daemon._tray = tray
+            daemon._record_correction("typo", "us", "us", "teh", "the", "typo:swap")
+            self.assertEqual(tray.refreshes, 1)
+            self.assertGreater(daemon._last_correction_at, 0.0)
+            last = daemon._recent_switches[0]
+            self.assertEqual(last["from_text"], "teh")
+            self.assertEqual(last["kind"], "typo")
+
+
 class TestFedoraPackaging(unittest.TestCase):
     def setUp(self) -> None:
         self.repo = Path(__file__).resolve().parent.parent
@@ -251,6 +335,11 @@ class TestFedoraPackaging(unittest.TestCase):
         self.assertIn("systemctl --global enable retype.service retype-ui.service", spec)
         self.assertIn("Requires:       gtk4-layer-shell", spec)
         self.assertIn("Requires:       gtk4", spec)
+
+    def test_rpm_spec_enables_gnome_appindicator(self) -> None:
+        spec = (self.repo / "packaging" / "fedora" / "retype.spec").read_text(encoding="utf-8")
+        self.assertIn("Requires:       gnome-shell-extension-appindicator", spec)
+        self.assertIn("gsettings set org.gnome.shell enabled-extensions", spec)
 
     def test_rpm_build_script_stages_units_and_runs_rpmbuild(self) -> None:
         script = (self.repo / "packaging" / "build_linux_rpm.sh").read_text(encoding="utf-8")

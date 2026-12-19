@@ -336,6 +336,7 @@ class RetypeDaemon:
         self._recent_switches: Deque[dict] = deque(maxlen=50)
         self._switch_count = 0
         self._correction_seq = 0
+        self._last_correction_at = 0.0
         self._report_uploader = report_uploader
         self._usage_state_path = usage_state_path
         self._report_hint_threshold = max(1, int(report_hint_threshold))
@@ -434,6 +435,7 @@ class RetypeDaemon:
         """Record a correction for the counter and the in-memory live UI feed."""
         self._record_correction_count(kind)
         self._correction_seq += 1
+        self._last_correction_at = time.monotonic()
         self._recent_switches.appendleft(
             {
                 "seq": self._correction_seq,
@@ -447,6 +449,7 @@ class RetypeDaemon:
                 "reason": reason,
             }
         )
+        self._refresh_tray()
 
     def _cleanup(self) -> None:
         self._flush_usage_state()
@@ -4362,6 +4365,8 @@ class RetypeDaemon:
                 "layout": self.layout_mgr.get_current_layout(),
                 "switch_count": self._switch_count,
                 "correction_count": self._usage_state.correction_count,
+                "last_correction": dict(self._recent_switches[0]) if self._recent_switches else None,
+                "last_correction_at": self._last_correction_at,
                 "autostart_supported": is_autostart_supported(),
                 "autostart_enabled": is_autostart_enabled(),
             },

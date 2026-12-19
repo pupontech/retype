@@ -107,6 +107,24 @@ EOF
   echo "==> Enabling and starting retype.service and retype-ui.service"
   systemctl --user daemon-reload
   systemctl --user enable --now retype.service retype-ui.service
+
+  # GNOME displays StatusNotifier tray icons through the AppIndicator extension.
+  if [[ -d /usr/share/gnome-shell/extensions/appindicatorsupport@rgcjonas.gmail.com ]]; then
+    if command -v gsettings >/dev/null 2>&1 && [[ -f /usr/share/glib-2.0/schemas/org.gnome.shell.gschema.xml ]]; then
+      CUR_EXT="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+      case "$CUR_EXT" in
+        *appindicatorsupport@rgcjonas.gmail.com*) ;;
+        ""|"[]"|"@as []") gsettings set org.gnome.shell enabled-extensions "['appindicatorsupport@rgcjonas.gmail.com']" >/dev/null 2>&1 || true ;;
+        *) gsettings set org.gnome.shell enabled-extensions "${CUR_EXT%]}, 'appindicatorsupport@rgcjonas.gmail.com']" >/dev/null 2>&1 || true ;;
+      esac
+    fi
+    if command -v gnome-extensions >/dev/null 2>&1; then
+      gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com >/dev/null 2>&1 || true
+    fi
+    echo "    GNOME top-bar tray: AppIndicator extension enabled (log out/in once if it was just installed)."
+  elif [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
+    echo "    Tip: install 'gnome-shell-extension-appindicator' to show Retype in the GNOME top bar."
+  fi
   sleep 0.6
   "${BIN_DIR}/retype" status || true
   echo ""
