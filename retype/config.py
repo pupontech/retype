@@ -54,6 +54,8 @@ class UsageState:
 
     correction_count: int = 0
     report_hint_shown: bool = False
+    typo_count: int = 0
+    layout_count: int = 0
 
     @classmethod
     def load(cls, path: Path | None = None) -> "UsageState":
@@ -66,12 +68,19 @@ class UsageState:
             return cls()
         if not isinstance(data, dict):
             return cls()
-        try:
-            count = max(0, int(data.get("correction_count", 0)))
-        except (TypeError, ValueError):
-            count = 0
-        shown = bool(data.get("report_hint_shown", False))
-        return cls(correction_count=count, report_hint_shown=shown)
+
+        def _count(key: str) -> int:
+            try:
+                return max(0, int(data.get(key, 0)))
+            except (TypeError, ValueError):
+                return 0
+
+        return cls(
+            correction_count=_count("correction_count"),
+            report_hint_shown=bool(data.get("report_hint_shown", False)),
+            typo_count=_count("typo_count"),
+            layout_count=_count("layout_count"),
+        )
 
     def save(self, path: Path | None = None) -> None:
         target = usage_state_path() if path is None else path
@@ -80,6 +89,8 @@ class UsageState:
         payload = {
             "correction_count": int(self.correction_count),
             "report_hint_shown": bool(self.report_hint_shown),
+            "typo_count": int(self.typo_count),
+            "layout_count": int(self.layout_count),
         }
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         try:
@@ -135,6 +146,8 @@ class Config:
     report_toast: bool = True
     # Show a desktop toast notification when an automatic arrow-key edit saves a report
     auto_report_toast: bool = True
+    # Show the on-screen correction card whenever retype fixes a word
+    correction_toast: bool = True
     # Upload sanitized, PII-verified sentence snippet ONLY when the user explicitly hits the report hotkey
     reporting_enabled: bool = True
     # Optional custom report submission endpoint (empty = RETYPE_REPORT_URL env var or default endpoint)
@@ -174,6 +187,7 @@ class Config:
         cfg.auto_report_on_edit = bool(cfg.auto_report_on_edit)
         cfg.report_toast = bool(cfg.report_toast)
         cfg.auto_report_toast = bool(cfg.auto_report_toast)
+        cfg.correction_toast = bool(cfg.correction_toast)
         cfg.reporting_enabled = bool(cfg.reporting_enabled)
         cfg.report_endpoint = str(cfg.report_endpoint or "").strip()
         if not cfg.manual_hotkey_enabled and "toggle_hotkey" not in data:
@@ -195,6 +209,7 @@ class Config:
             "auto_report_on_edit": bool(self.auto_report_on_edit),
             "report_toast": bool(self.report_toast),
             "auto_report_toast": bool(self.auto_report_toast),
+            "correction_toast": bool(self.correction_toast),
             "reporting_enabled": bool(self.reporting_enabled),
             "report_endpoint": str(self.report_endpoint or "").strip(),
             "manual_hotkey_enabled": self.toggle_hotkey != "none",

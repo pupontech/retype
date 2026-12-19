@@ -57,7 +57,7 @@ if [[ "${OS}" == "Linux" ]]; then
   fi
   rm -f "${SYSTEMD_DIR}/autoswitch.service"
 
-  echo "==> Installing systemd user service to ${SYSTEMD_DIR}/retype.service"
+  echo "==> Installing systemd user services to ${SYSTEMD_DIR}/"
   mkdir -p "${SYSTEMD_DIR}"
   cat > "${SYSTEMD_DIR}/retype.service" <<EOF
 [Unit]
@@ -68,6 +68,21 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 ExecStart=${BIN_DIR}/retype run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+  cat > "${SYSTEMD_DIR}/retype-ui.service" <<EOF
+[Unit]
+Description=Retype correction dashboard and popup helper
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/retype ui --hidden
 Restart=on-failure
 RestartSec=2
 
@@ -89,11 +104,13 @@ EOF
   sudo udevadm trigger --subsystem-match=input --action=change
   sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change
 
-  echo "==> Enabling and starting retype.service"
+  echo "==> Enabling and starting retype.service and retype-ui.service"
   systemctl --user daemon-reload
-  systemctl --user enable --now retype.service
+  systemctl --user enable --now retype.service retype-ui.service
   sleep 0.6
   "${BIN_DIR}/retype" status || true
+  echo ""
+  echo "Dashboard & correction popups: run 'retype ui' (or open Retype from your app grid)."
 elif [[ "${OS}" == "Darwin" ]]; then
   # macOS does not include ~/.local/bin in PATH by default; symlink into Homebrew bin if writable
   LINKED_PATH=""

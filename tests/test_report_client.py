@@ -614,10 +614,12 @@ class TestDaemonZeroNetworkAndUsageHint(unittest.TestCase):
             self.assertTrue(persisted.report_hint_shown)
             self.assertEqual(persisted.correction_count, 3)
 
-            # Subsequent corrections NEVER fire the hint again
+            # Subsequent corrections NEVER fire the hint again, but the all-time
+            # correction counter keeps growing.
             daemon._record_correction_count()
             daemon._record_correction_count()
             self.assertEqual(len(notices), 1)
+            self.assertEqual(daemon._usage_state.correction_count, 5)
 
             # Fresh daemon instance reading the same state.json NEVER fires again
             daemon2, _, _ = self._make_daemon(tmpdir, report_hint_threshold=3)
@@ -626,6 +628,7 @@ class TestDaemonZeroNetworkAndUsageHint(unittest.TestCase):
             for _ in range(5):
                 daemon2._record_correction_count()
             self.assertEqual(notices2, [])
+            self.assertEqual(daemon2._usage_state.correction_count, 8)
 
     def test_headless_notification_silently_noops(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -11,6 +11,37 @@
 - **English-only local autocorrect:** If you only have an English keyboard layout installed, `retype` fixes physical keyboard typos, spelling slips, missing spaces, and real-word context errors (`wroks` → `works`, `definately` → `definitely`, `where ware you` → `where are you`) with zero false positives on slang, URLs, and code — without ever switching layouts.
 - **Automatic English ↔ Hebrew layout switching:** If you also have Hebrew installed, `retype` detects wrong-layout typing (`us` ↔ `il`) live mid-word, deletes the mistyped characters, switches your OS layout, and replays the exact physical keystrokes — including mid-sentence bilingual switching and multi-word prefix back-correction.
 
+## Correction dashboard & popups (this fork)
+
+This fork adds a native GTK4 interface built in the visual language of our Cotabby app (warm charcoal / warm paper palette, serif page titles, soft cards, orange accent and pill switches):
+
+<p align="center">
+  <img width="720" alt="Retype dashboard overview with correction counter and recent corrections" src="docs/images/ui-overview.png" />
+</p>
+<p align="center">
+  <img width="420" alt="Corrections history" src="docs/images/ui-corrections.png" />
+  <img width="420" alt="Settings" src="docs/images/ui-settings.png" />
+</p>
+
+- **Correction dashboard:** run `retype ui`, click the Retype icon in your app grid, or choose **Open Retype…** in the tray menu. It shows whether Retype is active, the all-time correction counter, typo vs layout counts, recent corrections and quick settings (pause/resume, typo fixes, correction popups, toggle/report hotkeys).
+- **Live correction feedback:** every applied fix briefly shows a Cotabby-style card with `old → new`, the fix type and the running total — both inside the dashboard and, when Retype runs hidden in the background, on screen. On wlroots compositors (Hyprland, sway, KDE) this is a floating bottom-center layer-shell card; GNOME Wayland does not implement layer-shell, so there Retype sends a transient desktop notification instead of stealing keyboard focus. Turn it off under **Settings → Correction popups**.
+- **Correction counters:** all-time, typo and layout-switch counts are persisted in `~/.config/retype/state.json`. The list of recent corrected words stays in memory only and disappears when Retype restarts.
+
+### Fedora installer
+
+The fork builds a native RPM that installs `/usr/bin/retype`, the `/opt/retype` bundle, both systemd user services (`retype.service` and `retype-ui.service`), the udev rule, desktop entry and icons:
+
+```bash
+# build (needs rpm-build, gtk4, gtk4-layer-shell, PyInstaller + project deps)
+PYTHON_BIN="$PWD/.build-venv/bin/python" PYINSTALLER_BIN="$PWD/.build-venv/bin/pyinstaller" \
+  bash packaging/build_linux_rpm.sh
+
+# install the resulting dist/retype-<version>-1.fc<NN>.x86_64.rpm
+sudo dnf install ./dist/retype-*.rpm
+```
+
+The RPM scriptlets reload udev, enable both services for desktop logins (`systemctl --global enable`) and start/restart them for the invoking desktop user.
+
 ## Security & Privacy
 
 `retype` is MIT open-source and **makes zero network calls in the daemon** during normal typing (the only network actions are an explicit `retype update`, or an explicit issue report when you press the report hotkey / run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
@@ -50,6 +81,7 @@ Grab the latest prebuilt installer from **[GitHub Releases](https://github.com/u
 - **Windows (64-bit):** Download `Retype-Setup-<version>-windows-x64.exe` and double-click to install (no administrator password required).
   - **First-time opening (unsigned early release):** If Windows SmartScreen says **"Windows protected your PC"**, click **More info** → **Run anyway**.
 - **Linux (Ubuntu / Debian):** Download `retype_<version>_amd64.deb` and double-click to install via Software Center (or run `sudo apt install ./retype_<version>_amd64.deb`). For other Linux distros, use `retype-<version>-linux-x86_64.tar.gz`.
+- **Linux (Fedora):** Install the native RPM with `sudo dnf install ./retype-<version>-1.fc<NN>.x86_64.rpm` (or double-click it in Files). To build it from a checkout, see [Fedora installer](#fedora-installer).
 
 ### From source (developers)
 
@@ -59,7 +91,7 @@ git clone https://github.com/uriva/retype.git
 cd retype
 ./install.sh
 ```
-This sets up a local Python venv (`numpy` + `wordfreq`), installs `~/.local/bin/retype`, adds a `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables `retype.service`.
+This sets up a local Python venv (`numpy` + `wordfreq`), installs `~/.local/bin/retype`, adds a `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables `retype.service` plus `retype-ui.service` (the hidden dashboard/popup helper).
 
 #### macOS
 ```bash
@@ -103,7 +135,8 @@ python -m retype update
 ## CLI Commands
 
 ```bash
-retype status             # Live daemon status, toggle key, typo fixes, keyboards, recent switches
+retype status             # Live daemon status, toggle key, correction counters, recent fixes
+retype ui                 # Open the Retype dashboard (and enable live correction popups)
 retype toggle             # Pause or resume auto-switching
 retype typos off|on       # Opt out of (or re-enable) minor single-char typo fixes
 retype hotkey list        # List keyboard-only toggle key options (or set e.g. `retype hotkey double_lshift`)

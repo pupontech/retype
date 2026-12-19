@@ -156,6 +156,7 @@ class TrayController:
         request_quit: Callable[[], None],
         set_autostart: Optional[Callable[[bool], Any]] = None,
         open_accessibility_settings: Optional[Callable[[], None]] = None,
+        open_dashboard: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.get_state = get_state
         self.set_enabled = set_enabled
@@ -164,6 +165,7 @@ class TrayController:
         self.request_quit = request_quit
         self.set_autostart = set_autostart
         self.open_accessibility_settings = open_accessibility_settings
+        self.open_dashboard = open_dashboard
 
 
 class BaseTray:
@@ -287,6 +289,7 @@ _ID_SEP2 = 6
 _ID_QUIT = 7
 _ID_AUTOSTART = 8
 _ID_OPEN_ACCESSIBILITY = 9
+_ID_OPEN_DASHBOARD = 10
 _ID_HOTKEY_BASE = 100  # 100 + index in TOGGLE_HOTKEY_OPTIONS
 
 
@@ -417,6 +420,10 @@ class LinuxStatusNotifierTray(BaseTray):
                 "label": GLib.Variant("s", status_label),
                 "enabled": GLib.Variant("b", False),
             },
+            _ID_OPEN_DASHBOARD: {
+                "label": GLib.Variant("s", "Open Retype…"),
+                "enabled": GLib.Variant("b", True),
+            },
             _ID_TOGGLE_ENABLED: {
                 "label": GLib.Variant("s", toggle_label),
                 "enabled": GLib.Variant("b", True),
@@ -462,13 +469,15 @@ class LinuxStatusNotifierTray(BaseTray):
             next_depth = depth - 1 if depth > 0 else -1
             if item_id == _ID_ROOT:
                 st = self._ctrl.get_state()
-                child_ids = [
-                    _ID_STATUS,
+                child_ids = [_ID_STATUS]
+                if self._ctrl.open_dashboard is not None:
+                    child_ids.append(_ID_OPEN_DASHBOARD)
+                child_ids.extend([
                     _ID_TOGGLE_ENABLED,
                     _ID_SEP1,
                     _ID_TYPOS,
                     _ID_HOTKEY_MENU,
-                ]
+                ])
                 if self._ctrl.set_autostart is not None and st.get("autostart_supported"):
                     child_ids.append(_ID_AUTOSTART)
                 child_ids.extend([_ID_SEP2, _ID_QUIT])
@@ -534,7 +543,9 @@ class LinuxStatusNotifierTray(BaseTray):
 
     def _handle_menu_click(self, item_id: int) -> None:
         st = self._ctrl.get_state()
-        if item_id == _ID_TOGGLE_ENABLED:
+        if item_id == _ID_OPEN_DASHBOARD and self._ctrl.open_dashboard is not None:
+            self._ctrl.open_dashboard()
+        elif item_id == _ID_TOGGLE_ENABLED:
             self._ctrl.set_enabled(not bool(st.get("enabled", True)))
             self.refresh()
         elif item_id == _ID_TYPOS:

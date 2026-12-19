@@ -46,6 +46,26 @@ registry = lc_data_dir / "language-subtag-registry.txt"
 if registry.is_file():
     datas.append((str(registry), "langcodes/data"))
 
+# UI logo assets (small pre-scaled PNGs rendered by packaging/make_icons.py)
+assets_dir = REPO_ROOT / "retype" / "assets"
+for png in sorted(assets_dir.glob("*.png")):
+    datas.append((str(png), "retype/assets"))
+
+# Gtk4LayerShell has no built-in PyInstaller hook; bundle its typelib + library
+# explicitly (optional: Linux only, and only when installed on the build host).
+binaries = []
+if is_linux:
+    try:
+        from PyInstaller.utils.hooks.gi import GiModuleInfo
+
+        layer_info = GiModuleInfo("Gtk4LayerShell", "1.0")
+        if layer_info.available:
+            layer_bins, layer_datas, _layer_imports = layer_info.collect_typelib_data()
+            binaries.extend(layer_bins)
+            datas.extend(layer_datas)
+    except Exception:
+        pass
+
 # 2. Hidden imports (platform-specific modules loaded dynamically via platform_factory/tray)
 hiddenimports = [
     "retype.cli",
@@ -58,13 +78,26 @@ hiddenimports = [
     "retype.paths",
     "retype.tray",
     "retype.platform_factory",
+    "retype.ui",
+    "retype.ui_theme",
+    "retype.ipc",
 ]
 if is_mac:
     hiddenimports.append("retype.platform_mac")
 elif is_win:
     hiddenimports.append("retype.platform_win")
 elif is_linux:
-    hiddenimports.extend(["retype.gnome_layout", "gi", "gi.repository.GLib", "gi.repository.Gio", "gi.repository.IBus"])
+    hiddenimports.extend([
+        "retype.gnome_layout",
+        "retype.ui_gtk",
+        "gi",
+        "gi.repository.GLib",
+        "gi.repository.Gio",
+        "gi.repository.IBus",
+        "gi.repository.Gtk",
+        "gi.repository.Gdk",
+        "gi.repository.Pango",
+    ])
 
 # 3. Excludes to keep bundles lean and fast to start
 excludes = [
@@ -89,11 +122,21 @@ if not is_win:
 a = Analysis(
     [str(REPO_ROOT / "packaging" / "entry.py")],
     pathex=[str(REPO_ROOT)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
-    hooksconfig={},
+    hooksconfig=(
+        {
+            "gi": {
+                "module-versions": {"Gtk": "4.0", "Gdk": "4.0"},
+                "icons": [],
+                "themes": [],
+            }
+        }
+        if is_linux
+        else {}
+    ),
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,

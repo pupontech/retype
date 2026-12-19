@@ -333,8 +333,9 @@ class RetypeDaemon:
         self._edit_report_edited_at: float = 0.0
         self._edit_report_typed_fix: bool = False
         self._last_auto_report_at: float = 0.0
-        self._recent_switches: Deque[dict] = deque(maxlen=15)
+        self._recent_switches: Deque[dict] = deque(maxlen=50)
         self._switch_count = 0
+        self._correction_seq = 0
         self._report_uploader = report_uploader
         self._usage_state_path = usage_state_path
         self._report_hint_threshold = max(1, int(report_hint_threshold))
@@ -393,14 +394,21 @@ class RetypeDaemon:
         except OSError:
             pass
 
-    def _record_correction_count(self) -> None:
+    def _record_correction_count(self, kind: str = "typo") -> None:
+        """Count one applied correction (in memory immediately, persisted in batches).
+
+        Unlike the one-time report hint, the all-time counter never stops growing.
+        """
         self._switch_count += 1
-        if self._usage_state.report_hint_shown:
-            return
         self._usage_state.correction_count += 1
+        if kind in ("layout", "shortcut"):
+            self._usage_state.layout_count += 1
+        else:
+            self._usage_state.typo_count += 1
         self._usage_unsaved_delta += 1
         if (
-            self._usage_state.correction_count >= self._report_hint_threshold
+            not self._usage_state.report_hint_shown
+            and self._usage_state.correction_count >= self._report_hint_threshold
             and self.config.report_hotkey != "none"
         ):
             self._usage_state.report_hint_shown = True
@@ -413,6 +421,32 @@ class RetypeDaemon:
             )
         elif self._usage_unsaved_delta >= 5:
             self._flush_usage_state()
+
+    def _record_correction(
+        self,
+        kind: str,
+        from_layout: str,
+        to_layout: str,
+        from_text: str,
+        to_text: str,
+        reason: str,
+    ) -> None:
+        """Record a correction for the counter and the in-memory live UI feed."""
+        self._record_correction_count(kind)
+        self._correction_seq += 1
+        self._recent_switches.appendleft(
+            {
+                "seq": self._correction_seq,
+                "time": time.strftime("%H:%M:%S"),
+                "timestamp": round(time.time(), 3),
+                "kind": kind,
+                "from": from_layout,
+                "to": to_layout,
+                "from_text": from_text,
+                "to_text": to_text,
+                "reason": reason,
+            }
+        )
 
     def _cleanup(self) -> None:
         self._flush_usage_state()
@@ -684,6 +718,14 @@ class RetypeDaemon:
             f"typo:late-shift(dt:{dt_s * 1000.0:.0f}ms)",
             word_keys=list(self._word_buf),
         )
+        self._record_correction(
+            "typo",
+            cur_layout,
+            cur_layout,
+            pair[0],
+            pair[1],
+            f"typo:late-shift(dt:{dt_s * 1000.0:.0f}ms)",
+        )
         return True
 
     def _perform_typo_replace_passive(
@@ -933,16 +975,13 @@ class RetypeDaemon:
                     self._open_single_quote = True
                 elif decision.to_text.endswith("'"):
                     self._open_single_quote = False
-            self._record_correction_count()
-            self._recent_switches.appendleft(
-                {
-                    "time": time.strftime("%H:%M:%S"),
-                    "from": decision.from_layout,
-                    "to": decision.to_layout,
-                    "from_text": from_text,
-                    "to_text": to_text,
-                    "reason": decision.reason,
-                }
+            self._record_correction(
+                "layout",
+                decision.from_layout,
+                decision.to_layout,
+                from_text,
+                to_text,
+                decision.reason,
             )
         return True
 
@@ -1187,16 +1226,13 @@ class RetypeDaemon:
                     self._last_observed_layout = decision.to_layout
                     if decision.from_layout == "il" or decision.to_layout == "il":
                         self._last_il_time = now_ts
-                    self._record_correction_count()
-                    self._recent_switches.appendleft(
-                        {
-                            "time": time.strftime("%H:%M:%S"),
-                            "from": decision.from_layout,
-                            "to": decision.to_layout,
-                            "from_text": from_text,
-                            "to_text": to_text,
-                            "reason": f"idle:{decision.reason}",
-                        }
+                    self._record_correction(
+                        "layout",
+                        decision.from_layout,
+                        decision.to_layout,
+                        from_text,
+                        to_text,
+                        f"idle:{decision.reason}",
                     )
                 return ok
 
@@ -1518,7 +1554,14 @@ class RetypeDaemon:
             },
         )
         if ok_t:
-            self._record_correction_count()
+            self._record_correction(
+                "typo",
+                current_layout,
+                current_layout,
+                typo.from_text,
+                typo.to_text,
+                f"idle:{typo.reason}",
+            )
             if replaced_prev_word and self._word_chain:
                 self._word_chain.pop()
             # Keep _word_buf aligned with the final word on screen (split on Space if space-shift)
@@ -1548,16 +1591,6 @@ class RetypeDaemon:
             self._word_lead_echo_arm = None
             self._word_lead_echo_bounced = False
             self._word_swap_echo_held = False
-            self._recent_switches.appendleft(
-                {
-                    "time": time.strftime("%H:%M:%S"),
-                    "from": current_layout,
-                    "to": current_layout,
-                    "from_text": typo.from_text,
-                    "to_text": typo.to_text,
-                    "reason": f"idle:{typo.reason}",
-                }
-            )
             t_lay, t_norm = _typo_suppression_key(current_layout, typo.from_text)
             self._pending_typo_undo = (t_lay, t_norm, now_ts, 0, True)
             self._recent_typo_fixes.append((t_lay, t_norm, now_ts))
@@ -1617,7 +1650,6 @@ class RetypeDaemon:
         if switched:
             self._last_observed_layout = "us"
             self._shortcut_restore_layout = current_layout if is_restorable_edit_shortcut else None
-            self._record_correction_count()
             key_label = render_keystrokes([KeyStroke(code, False)], "us") or str(code)
             from_sc = f"shortcut+{render_keystrokes([KeyStroke(code, False)], current_layout)}"
             to_sc = f"shortcut+{key_label}"
@@ -1631,16 +1663,7 @@ class RetypeDaemon:
                 "shortcut",
                 extra={"restorable": is_restorable_edit_shortcut},
             )
-            self._recent_switches.appendleft(
-                {
-                    "time": time.strftime("%H:%M:%S"),
-                    "from": current_layout,
-                    "to": "us",
-                    "from_text": from_sc,
-                    "to_text": to_sc,
-                    "reason": "shortcut",
-                }
-            )
+            self._record_correction("shortcut", current_layout, "us", from_sc, to_sc, "shortcut")
 
     def _restore_layout_after_shortcut(self, target_layout: str) -> None:
         """Restore the pre-shortcut layout (e.g. Hebrew) after a pure in-field Ctrl editing
@@ -2064,20 +2087,12 @@ class RetypeDaemon:
         return True
 
     def _record_double_space_fix(self, current_layout: str) -> None:
-        self._record_correction_count()
         log.info("Double-space fix [%s]: '  ' -> ' '", current_layout)
         self._flight_recorder.record_decision(
             "double_space_fix", current_layout, current_layout, "  ", " ", "typo:double-space"
         )
-        self._recent_switches.appendleft(
-            {
-                "time": time.strftime("%H:%M:%S"),
-                "from": current_layout,
-                "to": current_layout,
-                "from_text": "  ",
-                "to_text": " ",
-                "reason": "typo:double-space",
-            }
+        self._record_correction(
+            "spacing", current_layout, current_layout, "  ", " ", "typo:double-space"
         )
 
     def _on_word_boundary(
@@ -2399,7 +2414,6 @@ class RetypeDaemon:
                     extra={"ok": ok_c},
                 )
                 if ok_c:
-                    self._record_correction_count()
                     fixed_completed = CompletedWord(
                         keys=fixed_keys,
                         trigger=trigger,
@@ -2413,15 +2427,13 @@ class RetypeDaemon:
                         self._word_chain.append(fixed_completed)
                     else:
                         self._word_chain.clear()
-                    self._recent_switches.appendleft(
-                        {
-                            "time": time.strftime("%H:%M:%S"),
-                            "from": current_layout,
-                            "to": current_layout,
-                            "from_text": rendered,
-                            "to_text": fixed_text,
-                            "reason": "hebrew-comma",
-                        }
+                    self._record_correction(
+                        "punctuation",
+                        current_layout,
+                        current_layout,
+                        rendered,
+                        fixed_text,
+                        "hebrew-comma",
                     )
                     self._record_post_word_trigger(trigger, now, fixed_text, trailing=trailing_c)
                 else:
@@ -2778,7 +2790,14 @@ class RetypeDaemon:
                         },
                     )
                     if ok_t:
-                        self._record_correction_count()
+                        self._record_correction(
+                            "typo",
+                            current_layout,
+                            current_layout,
+                            typo.from_text,
+                            typo.to_text,
+                            typo.reason,
+                        )
                         for _ in range(replaced_prev_count):
                             if self._word_chain:
                                 self._word_chain.pop()
@@ -2827,16 +2846,6 @@ class RetypeDaemon:
                             self._word_chain.append(fixed_completed)
                         else:
                             self._word_chain.clear()
-                        self._recent_switches.appendleft(
-                            {
-                                "time": time.strftime("%H:%M:%S"),
-                                "from": current_layout,
-                                "to": current_layout,
-                                "from_text": typo.from_text,
-                                "to_text": typo.to_text,
-                                "reason": typo.reason,
-                            }
-                        )
                         t_lay, t_norm = _typo_suppression_key(current_layout, typo.from_text)
                         self._pending_typo_undo = (t_lay, t_norm, now, 0, not bool(trailing_t))
                         self._recent_typo_fixes.append((t_lay, t_norm, now))
@@ -3010,7 +3019,14 @@ class RetypeDaemon:
                     self._open_single_quote = True
                 elif decision.to_text.endswith("'"):
                     self._open_single_quote = False
-            self._record_correction_count()
+            self._record_correction(
+                "layout",
+                decision.from_layout,
+                decision.to_layout,
+                from_text,
+                to_text,
+                decision.reason,
+            )
             rec = RetypeRecord(
                 keys=replace_keys,
                 trigger=trigger,
@@ -3033,16 +3049,6 @@ class RetypeDaemon:
             self._last_completed = switched_completed
             if trigger.code == KEY_SPACE:
                 self._word_chain.append(switched_completed)
-            self._recent_switches.appendleft(
-                {
-                    "time": time.strftime("%H:%M:%S"),
-                    "from": decision.from_layout,
-                    "to": decision.to_layout,
-                    "from_text": from_text,
-                    "to_text": to_text,
-                    "reason": decision.reason,
-                }
-            )
             self._record_post_word_trigger(trigger, rec.timestamp, to_text, trailing=trailing_keys)
         else:
             self._reset_space_tracking()
@@ -3251,6 +3257,12 @@ class RetypeDaemon:
             self.config.save()
         log.info("Minor typo correction %s", "ENABLED" if enabled else "DISABLED")
         self._refresh_tray()
+
+    def set_correction_toast(self, enabled: bool) -> None:
+        self.config.correction_toast = bool(enabled)
+        if self._owns_vkbd:
+            self.config.save()
+        log.info("Correction popups %s", "ENABLED" if enabled else "DISABLED")
 
     def set_toggle_hotkey(self, hotkey_id: str) -> None:
         if hotkey_id not in VALID_TOGGLE_HOTKEYS:
@@ -4136,16 +4148,13 @@ class RetypeDaemon:
                             extra={"ok": ok_qg, "delete_count": 1},
                         )
                         if ok_qg:
-                            self._record_correction_count()
-                            self._recent_switches.appendleft(
-                                {
-                                    "time": time.strftime("%H:%M:%S"),
-                                    "from": "il",
-                                    "to": "il",
-                                    "from_text": "?<",
-                                    "to_text": "?",
-                                    "reason": "typo:insert(il-question-graze-lt)",
-                                }
+                            self._record_correction(
+                                "typo",
+                                "il",
+                                "il",
+                                "?<",
+                                "?",
+                                "typo:insert(il-question-graze-lt)",
                             )
                         return
                 if (
@@ -4285,8 +4294,15 @@ class RetypeDaemon:
                 self.set_auto_report_toast(True)
             elif arg in ("off", "0", "false"):
                 self.set_auto_report_toast(False)
+        elif cmd == "correction_toast":
+            if arg in ("on", "1", "true"):
+                self.set_correction_toast(True)
+            elif arg in ("off", "0", "false"):
+                self.set_correction_toast(False)
         elif cmd == "report":
             captured_report = self.capture_issue_report(source="ipc", note=arg)
+        elif cmd == "clear_recent":
+            self._recent_switches.clear()
         elif cmd == "quit":
             self.request_quit()
         elif cmd == "reload":
@@ -4318,7 +4334,11 @@ class RetypeDaemon:
             "pointers": [d.name for d in self.monitor.pointers],
             "permission_errors": len(self.monitor.permission_errors),
             "switch_count": self._switch_count,
+            "correction_count": self._usage_state.correction_count,
+            "typo_count": self._usage_state.typo_count,
+            "layout_count": self._usage_state.layout_count,
             "recent_switches": list(self._recent_switches),
+            "correction_toast": bool(self.config.correction_toast),
         }
         if captured_report is not None:
             resp["report"] = {
@@ -4332,6 +4352,7 @@ class RetypeDaemon:
         if not self._owns_vkbd or not self.config.tray_enabled:
             return
         from .autostart import is_autostart_enabled, is_autostart_supported, set_autostart
+        from .ui import launch_ui
 
         ctrl = TrayController(
             get_state=lambda: {
@@ -4340,6 +4361,7 @@ class RetypeDaemon:
                 "toggle_hotkey": self.config.toggle_hotkey,
                 "layout": self.layout_mgr.get_current_layout(),
                 "switch_count": self._switch_count,
+                "correction_count": self._usage_state.correction_count,
                 "autostart_supported": is_autostart_supported(),
                 "autostart_enabled": is_autostart_enabled(),
             },
@@ -4348,6 +4370,7 @@ class RetypeDaemon:
             set_toggle_hotkey=self.set_toggle_hotkey,
             request_quit=self.request_quit,
             set_autostart=lambda v: set_autostart(v),
+            open_dashboard=(lambda: launch_ui()) if sys.platform.startswith("linux") else None,
         )
         tray = create_tray(ctrl)
         if tray.start():

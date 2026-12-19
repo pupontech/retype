@@ -82,16 +82,32 @@ RestartSec=2
 WantedBy=graphical-session.target
 EOF
 
+cat > "$PKG_ROOT/usr/lib/systemd/user/retype-ui.service" <<'EOF'
+[Unit]
+Description=Retype correction dashboard and popup helper
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/retype ui --hidden
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
 cat > "$PKG_ROOT/usr/share/applications/retype.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Retype
-Comment=Automatic Hebrew and English keyboard layout switcher
-Exec=/usr/bin/retype
+Comment=Fix typos and wrong-layout words, and see every correction
+Exec=/usr/bin/retype ui
 Icon=retype
 Terminal=false
 Categories=Utility;
-StartupNotify=false
+StartupNotify=true
 EOF
 
 INSTALLED_KB="$(du -sk "$PKG_ROOT/opt" "$PKG_ROOT/usr" | awk '{sum += $1} END {print sum}')"
@@ -103,7 +119,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libgirepository-1.0-1 | libgirepository-2.0-0, gir1.2-ibus-1.0, gir1.2-glib-2.0
+Depends: libc6, libgirepository-1.0-1 | libgirepository-2.0-0, gir1.2-ibus-1.0, gir1.2-glib-2.0, gir1.2-gtk-4.0, adwaita-icon-theme
 Recommends: gnome-shell-extension-appindicator
 Maintainer: Uri Valevski <uri@uriv.me>
 Homepage: https://retype.uriv.me
@@ -127,7 +143,7 @@ if [ "$1" = "configure" ]; then
 
     # Enable user service for desktop sessions
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl --global enable retype.service >/dev/null 2>&1 || true
+        systemctl --global enable retype.service retype-ui.service >/dev/null 2>&1 || true
 
         # Start immediately for the invoking desktop user if a session bus is active
         TARGET_USER="${SUDO_USER:-}"
@@ -138,7 +154,7 @@ if [ "$1" = "configure" ]; then
             TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
             if [ -n "$TARGET_UID" ] && [ -d "/run/user/$TARGET_UID" ]; then
                 su -s /bin/sh "$TARGET_USER" -c \
-                    "XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user restart retype.service" \
+                    "XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user restart retype.service retype-ui.service" \
                     >/dev/null 2>&1 || true
             fi
         fi
@@ -163,7 +179,7 @@ if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
             TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
             if [ -n "$TARGET_UID" ] && [ -d "/run/user/$TARGET_UID" ]; then
                 su -s /bin/sh "$TARGET_USER" -c \
-                    "XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user stop retype.service" \
+                    "XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus systemctl --user stop retype.service retype-ui.service" \
                     >/dev/null 2>&1 || true
             fi
         fi
@@ -179,7 +195,7 @@ set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl --global disable retype.service >/dev/null 2>&1 || true
+        systemctl --global disable retype.service retype-ui.service >/dev/null 2>&1 || true
     fi
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules >/dev/null 2>&1 || true
@@ -207,6 +223,7 @@ mkdir -p "$TAR_STAGE"
 cp -a dist/retype/. "$TAR_STAGE/"
 cp "$PKG_ROOT/usr/lib/udev/rules.d/70-retype.rules" "$TAR_STAGE/70-retype.rules"
 cp "$PKG_ROOT/usr/lib/systemd/user/retype.service" "$TAR_STAGE/retype.service"
+cp "$PKG_ROOT/usr/lib/systemd/user/retype-ui.service" "$TAR_STAGE/retype-ui.service"
 
 TAR_PATH="dist/retype-${VERSION}-linux-${TAR_ARCH}.tar.gz"
 rm -f "$TAR_PATH"

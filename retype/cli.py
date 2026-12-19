@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import shutil
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -17,11 +15,11 @@ from .config import (
     Config,
     add_ignore_word,
     config_dir,
-    control_socket_path,
     reports_path,
     toggle_hotkey_label,
 )
 from .detector import LanguageDetector
+from .ipc import send_ipc
 from .keycodes import string_to_keystrokes
 from .reports import (
     annotate_report,
@@ -33,25 +31,7 @@ from .reports import (
 
 
 def _send_ipc(cmd: str) -> Optional[dict]:
-    if not hasattr(socket, "AF_UNIX"):
-        return None
-    sock_path = control_socket_path()
-    if not sock_path.exists():
-        return None
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(2.0)
-            s.connect(str(sock_path))
-            s.sendall((cmd + "\n").encode("utf-8"))
-            data = b""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        return json.loads(data.decode("utf-8"))
-    except Exception:
-        return None
+    return send_ipc(cmd)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -139,7 +119,11 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     print(f"Typo fixes:   {typos}")
     print(f"Model:        {resp.get('model', 'unknown')}")
     print(f"Keyboards:    {', '.join(resp['keyboards']) or 'none'}")
-    print(f"Switches:     {resp['switch_count']}")
+    total = resp.get("correction_count", resp["switch_count"])
+    print(
+        f"Corrections:  {total} total ({resp['switch_count']} this session, "
+        f"{resp.get('typo_count', 0)} typos, {resp.get('layout_count', 0)} layout)"
+    )
     if saved_reports:
         print(f"Reports:      {saved_reports} saved ({reports_path()})")
     if resp["recent_switches"]:
@@ -150,6 +134,12 @@ def _cmd_status(_args: argparse.Namespace) -> int:
                 f"{sw['from_text']!r} -> {sw['to_text']!r} ({sw['reason']})"
             )
     return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from .ui import run_ui
+
+    return run_ui(hidden=bool(getattr(args, "hidden", False)))
 
 
 def _cmd_ipc(cmd: str) -> int:
@@ -557,6 +547,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_test.add_argument("-l", "--layout", choices=["us", "il"], default=None, help="Assume typed under this layout")
 
     sub.add_parser("status", help="Show running daemon status and recent switches")
+    p_ui = sub.add_parser("ui", help="Open the Retype dashboard and live correction popups")
+    p_ui.add_argument(
+        "--hidden",
+        action="store_true",
+        help="Start in the background (keeps popups working without opening the window)",
+    )
     sub.add_parser("toggle", help="Pause or resume auto-switching")
     sub.add_parser("pause", help="Pause auto-switching")
     sub.add_parser("resume", help="Resume auto-switching")
@@ -629,6 +625,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_test(args)
     if cmd == "status":
         return _cmd_status(args)
+    if cmd == "ui":
+        return _cmd_ui(args)
     if cmd in ("toggle", "pause", "resume", "reload"):
         return _cmd_ipc(cmd)
     if cmd == "typos":
