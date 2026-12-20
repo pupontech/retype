@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import shutil
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -17,11 +15,11 @@ from .config import (
     Config,
     add_ignore_word,
     config_dir,
-    control_socket_path,
     reports_path,
     toggle_hotkey_label,
 )
 from .detector import LanguageDetector
+from .ipc import send_ipc
 from .keycodes import string_to_keystrokes
 from .reports import (
     annotate_report,
@@ -33,25 +31,7 @@ from .reports import (
 
 
 def _send_ipc(cmd: str) -> Optional[dict]:
-    if not hasattr(socket, "AF_UNIX"):
-        return None
-    sock_path = control_socket_path()
-    if not sock_path.exists():
-        return None
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(2.0)
-            s.connect(str(sock_path))
-            s.sendall((cmd + "\n").encode("utf-8"))
-            data = b""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        return json.loads(data.decode("utf-8"))
-    except Exception:
-        return None
+    return send_ipc(cmd)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

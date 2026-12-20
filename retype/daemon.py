@@ -26,6 +26,7 @@ from .config import (
     toggle_hotkey_label,
 )
 from .detector import LanguageDetector, TypoDecision
+from .ipc import PipeIpcServer, uses_named_pipe
 from .input_io import RawKeyEvent
 from .report_client import (
     ReportUploadResult,
@@ -275,6 +276,10 @@ class RetypeDaemon:
             self.vkbd = vkbd
             self._owns_vkbd = False
         self._ipc_sock: Optional[socket.socket] = None
+        # Windows serves IPC from a pipe thread; this lock keeps those requests
+        # from interleaving with event processing on the main loop.
+        self._ipc_lock = threading.RLock()
+        self._pipe_server: Optional[PipeIpcServer] = None
 
         # Modifier, held-key & word-buffer state
         self._held_shift: Set[int] = set()
@@ -364,6 +369,11 @@ class RetypeDaemon:
             self.vkbd.forward_raw(code, value)
 
     def _setup_ipc(self) -> None:
+        if uses_named_pipe():
+            server = PipeIpcServer(self._dispatch_ipc_locked)
+            if server.start():
+                self._pipe_server = server
+            return
         if not hasattr(socket, "AF_UNIX"):
             return
         sock_path = control_socket_path()
@@ -439,6 +449,9 @@ class RetypeDaemon:
             except OSError:
                 pass
             self._ipc_sock = None
+        if self._pipe_server is not None:
+            self._pipe_server.close()
+            self._pipe_server = None
         try:
             control_socket_path().unlink()
         except FileNotFoundError:
@@ -4254,6 +4267,10 @@ class RetypeDaemon:
             except OSError:
                 pass
 
+    def _dispatch_ipc_locked(self, cmd: str, arg: str = "") -> dict:
+        with self._ipc_lock:
+            return self._dispatch_ipc(cmd, arg)
+
     def _dispatch_ipc(self, cmd: str, arg: str = "") -> dict:
         captured_report: Optional[dict] = None
         if cmd == "toggle":
@@ -4455,19 +4472,20 @@ class RetypeDaemon:
                     else:
                         wait_timeout = min(poll_timeout, max(0.02, remaining_s))
                 events, ready_extra = self.monitor.poll(extra_fds=extra, timeout=wait_timeout)
-                if events:
-                    self.process_events(events)
-                elif (
-                    idle_ms > 0
-                    and self._passthrough
-                    and not self._word_idle_corrected
-                    and len(self._word_buf) >= 2
-                ):
-                    self._try_idle_correction()
-                if ready_extra:
-                    self._handle_ipc()
-                if self._tray is not None:
-                    self._tray.pump()
+                with self._ipc_lock:
+                    if events:
+                        self.process_events(events)
+                    elif (
+                        idle_ms > 0
+                        and self._passthrough
+                        and not self._word_idle_corrected
+                        and len(self._word_buf) >= 2
+                    ):
+                        self._try_idle_correction()
+                    if ready_extra:
+                        self._handle_ipc()
+                    if self._tray is not None:
+                        self._tray.pump()
         finally:
             self._cleanup()
             log.info("retype stopped.")
