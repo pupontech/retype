@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "retype"
-version = "0.2.3"
+version = "0.2.3.3"
 description = "Automatic keyboard layout switcher & local typing correction for Linux, macOS, and Windows"
 readme = "README.md"
 license = {text = "MIT"}

@@ -83,9 +83,9 @@ hiddenimports = [
     "retype.ipc",
 ]
 if is_mac:
-    hiddenimports.append("retype.platform_mac")
+    hiddenimports.extend(["retype.platform_mac", "retype.ui_tk"])
 elif is_win:
-    hiddenimports.append("retype.platform_win")
+    hiddenimports.extend(["retype.platform_win", "retype.ui_tk"])
 elif is_linux:
     hiddenimports.extend([
         "retype.gnome_layout",
@@ -102,7 +102,6 @@ elif is_linux:
 # 3. Excludes to keep bundles lean and fast to start
 excludes = [
     "torch",
-    "tkinter",
     "matplotlib",
     "scipy",
     "PIL",
@@ -112,6 +111,8 @@ excludes = [
     "pydoc",
     "lib2to3",
 ]
+if is_linux:
+    excludes.append("tkinter")  # Linux uses the GTK4 UI; Tk is only bundled for ui_tk
 if not is_linux:
     excludes.extend(["gi", "retype.gnome_layout"])
 if not is_mac:

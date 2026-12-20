@@ -205,8 +205,29 @@ class TestUiThemeAndHelpers(unittest.TestCase):
             self.assertEqual(argv[1:], ["ui", "--hidden"])
 
     def test_run_ui_without_display_is_clean_error(self) -> None:
-        with mock.patch.dict("os.environ", {}, clear=True):
+        # Linux needs a Wayland/X11 session for the GTK UI.
+        with mock.patch.object(ui.sys, "platform", "linux"), mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(ui.run_ui(), 1)
+
+    def test_run_ui_uses_tkinter_on_windows_and_macos(self) -> None:
+        for platform in ("win32", "darwin"):
+            with mock.patch.object(ui.sys, "platform", platform), mock.patch(
+                "retype.ui_tk.run_tk_ui", return_value=0
+            ) as run_tk:
+                self.assertEqual(ui.run_ui(hidden=True), 0)
+                run_tk.assert_called_once_with(hidden=True)
+
+    def test_fast_ui_entry_only_handles_plain_ui_commands(self) -> None:
+        with mock.patch.object(ui, "run_ui", return_value=0) as run:
+            self.assertEqual(ui.fast_ui_entry(["ui"]), 0)
+            run.assert_called_with(hidden=False)
+            self.assertEqual(ui.fast_ui_entry(["ui", "--hidden"]), 0)
+            run.assert_called_with(hidden=True)
+            run.reset_mock()
+            self.assertIsNone(ui.fast_ui_entry([]))
+            self.assertIsNone(ui.fast_ui_entry(["status"]))
+            self.assertIsNone(ui.fast_ui_entry(["ui", "--help"]))
+            run.assert_not_called()
 
     def test_send_ipc_returns_none_when_socket_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -1236,6 +1236,8 @@ class WindowsSystemTray(BaseTray):
                         _ID_STATUS,
                         f"retype — {'Active' if enabled else 'Paused'} ({layout})",
                     )
+                    if self._ctrl.open_dashboard is not None:
+                        user32.AppendMenuW(hmenu, MF_STRING, _ID_OPEN_DASHBOARD, "Open Retype…")
                     user32.AppendMenuW(
                         hmenu,
                         MF_STRING,
@@ -1274,7 +1276,9 @@ class WindowsSystemTray(BaseTray):
                     user32.DestroyMenu(hsub)
                     user32.DestroyMenu(hmenu)
 
-                    if cmd == _ID_TOGGLE_ENABLED:
+                    if cmd == _ID_OPEN_DASHBOARD and self._ctrl.open_dashboard is not None:
+                        self._ctrl.open_dashboard()
+                    elif cmd == _ID_TOGGLE_ENABLED:
                         self._ctrl.set_enabled(not enabled)
                         update_nid(hwnd, NIM_MODIFY)
                     elif cmd == _ID_TYPOS:
@@ -1290,6 +1294,9 @@ class WindowsSystemTray(BaseTray):
                         update_nid(hwnd, NIM_MODIFY)
 
                 def _wndproc(hwnd, msg_id, wparam, lparam):
+                    if msg_id == self._WM_TRAY and lparam == WM_LBUTTONUP and self._ctrl.open_dashboard is not None:
+                        self._ctrl.open_dashboard()
+                        return 0
                     if msg_id == self._WM_TRAY and lparam in (WM_RBUTTONUP, WM_LBUTTONUP):
                         show_menu(hwnd)
                         return 0

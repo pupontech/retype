@@ -237,6 +237,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     cleaned = _strip_launcher_args(raw_args)
     if cleaned:
+        from .ui import fast_ui_entry
+
+        fast = fast_ui_entry(cleaned)
+        if fast is not None:
+            return fast
         from .cli import main as cli_main
 
         return cli_main(cleaned)
