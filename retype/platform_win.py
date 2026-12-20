@@ -1,7 +1,10 @@
 """Windows backend for retype using native Win32 ctypes (zero extra dependencies).
 
-- Global input monitor: SetWindowsHookExW (WH_KEYBOARD_LL + WH_MOUSE_LL) on a background
+- Global input monitor: SetWindowsHookExW (WH_KEYBOARD_LL) on a background
   message-loop thread, ignoring our own injected events (LLKHF_INJECTED).
+  Mouse clicks are polled with GetAsyncKeyState instead of a WH_MOUSE_LL hook: a
+  Python mouse hook needs the GIL for every cursor move, so the pointer stalls
+  whenever the daemon is busy running the models.
 - Active layout & switching: GetKeyboardLayout + PostMessageW(WM_INPUTLANGCHANGEREQUEST)
   targeting the exact HKL directly (no Alt+Shift / Win+Space conflicts).
 - Key injection: SendInput with KEYEVENTF_SCANCODE / VK codes.
@@ -172,24 +175,17 @@ if sys.platform == "win32":
     HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
     WH_KEYBOARD_LL = 13
-    WH_MOUSE_LL = 14
     WM_KEYDOWN = 0x0100
     WM_KEYUP = 0x0101
     WM_SYSKEYDOWN = 0x0104
     WM_SYSKEYUP = 0x0105
-    WM_LBUTTONDOWN = 0x0201
-    WM_RBUTTONDOWN = 0x0204
-    WM_MBUTTONDOWN = 0x0207
     WM_INPUTLANGCHANGEREQUEST = 0x0050
     LLKHF_INJECTED = 0x10
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
 
-    _MOUSE_BTN_MAP: Dict[int, int] = {
-        WM_LBUTTONDOWN: BTN_LEFT,
-        WM_RBUTTONDOWN: BTN_RIGHT,
-        WM_MBUTTONDOWN: BTN_MIDDLE,
-    }
+    # (virtual key, evdev button) pairs polled for clicks: VK_LBUTTON, VK_RBUTTON, VK_MBUTTON.
+    _MOUSE_BUTTON_VKS: Tuple[Tuple[int, int], ...] = ((0x01, BTN_LEFT), (0x02, BTN_RIGHT), (0x04, BTN_MIDDLE))
 
     class KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -293,6 +289,9 @@ if sys.platform == "win32":
     user32.GetKeyState.argtypes = [ctypes.c_int]
     user32.GetKeyState.restype = wintypes.SHORT
 
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
+
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
 
@@ -365,7 +364,7 @@ if sys.platform == "win32":
             return self.get_current_layout() == target_layout
 
     class WindowsInputMonitor:
-        """Low-level Win32 keyboard & mouse hook delivering RawKeyEvents."""
+        """Low-level Win32 keyboard hook plus polled mouse clicks, delivering RawKeyEvents."""
 
         # grab_keyboards() is currently a no-op on Windows (keys are not swallowed).
         supports_grab = False
@@ -378,9 +377,8 @@ if sys.platform == "win32":
             self._thread: Optional[threading.Thread] = None
             self._thread_id: int = 0
             self._h_kbd: Optional[int] = None
-            self._h_mouse: Optional[int] = None
             self._kbd_cb = None
-            self._mouse_cb = None
+            self._mouse_down: Dict[int, bool] = {vk: False for vk, _ in _MOUSE_BUTTON_VKS}
             self.permission_errors: List[str] = []
             self._start_hook_thread()
 
@@ -405,24 +403,12 @@ if sys.platform == "win32":
                 pass
             return user32.CallNextHookEx(self._h_kbd, nCode, wParam, lParam)
 
-        def _mouse_proc(self, nCode: int, wParam: int, lParam: int) -> int:
-            try:
-                if nCode >= 0 and wParam in _MOUSE_BTN_MAP:
-                    self._queue.put(
-                        RawKeyEvent(_MOUSE_BTN_MAP[wParam], 1, True, "Win32Mouse", time.monotonic())
-                    )
-            except Exception:
-                pass
-            return user32.CallNextHookEx(self._h_mouse, nCode, wParam, lParam)
-
         def _start_hook_thread(self) -> None:
             def _run() -> None:
                 try:
                     self._thread_id = int(kernel32.GetCurrentThreadId())
                     self._kbd_cb = HOOKPROC(self._kbd_proc)
-                    self._mouse_cb = HOOKPROC(self._mouse_proc)
                     self._h_kbd = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_cb, None, 0)
-                    self._h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, None, 0)
                 finally:
                     self._ready.set()
                 msg = wintypes.MSG()
@@ -437,9 +423,6 @@ if sys.platform == "win32":
                     if self._h_kbd:
                         user32.UnhookWindowsHookEx(self._h_kbd)
                         self._h_kbd = None
-                    if self._h_mouse:
-                        user32.UnhookWindowsHookEx(self._h_mouse)
-                        self._h_mouse = None
 
             self._thread = threading.Thread(target=_run, daemon=True)
             self._thread.start()
@@ -459,10 +442,23 @@ if sys.platform == "win32":
 
         @property
         def pointers(self) -> List[InputDevice]:
-            return [InputDevice("win32-mouse", -1, "Windows Mouse Hook", False, True)]
+            return [InputDevice("win32-mouse", -1, "Windows Mouse Buttons", False, True)]
 
         def is_capslock_on(self) -> bool:
             return bool(user32.GetKeyState(0x14) & 0x0001)
+
+        def _poll_mouse_buttons(self) -> List[RawKeyEvent]:
+            out: List[RawKeyEvent] = []
+            for vk, btn in _MOUSE_BUTTON_VKS:
+                state = user32.GetAsyncKeyState(vk)
+                down = bool(state & 0x8000)
+                # Bit 0 ("pressed since the last call") catches a click that went down
+                # and up between two polls, e.g. while the daemon was busy.
+                tapped = bool(state & 0x0001) and not down
+                if (down and not self._mouse_down[vk]) or tapped:
+                    out.append(RawKeyEvent(btn, 1, True, "Win32Mouse", time.monotonic()))
+                self._mouse_down[vk] = down
+            return out
 
         def read_nonblocking(self) -> List[RawKeyEvent]:
             out: List[RawKeyEvent] = []
@@ -471,19 +467,27 @@ if sys.platform == "win32":
                     out.append(self._queue.get_nowait())
                 except queue.Empty:
                     break
+            mouse = self._poll_mouse_buttons()
+            if mouse:
+                out.extend(mouse)
+                out.sort(key=lambda ev: ev.timestamp)
             return out
 
         def poll(self, extra_fds=None, timeout: float = 0.2) -> Tuple[List[RawKeyEvent], List[int]]:
-            out = self.read_nonblocking()
-            if out:
-                return out, []
-            try:
-                ev = self._queue.get(timeout=timeout)
-                out.append(ev)
-                out.extend(self.read_nonblocking())
-            except queue.Empty:
-                pass
-            return out, []
+            # Wake at least every 15 ms so mouse clicks are noticed while idle.
+            deadline = time.monotonic() + timeout
+            while True:
+                out = self.read_nonblocking()
+                if out:
+                    return out, []
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return [], []
+                try:
+                    ev = self._queue.get(timeout=min(remaining, 0.015))
+                except queue.Empty:
+                    continue
+                return [ev] + self.read_nonblocking(), []
 
         def close(self) -> None:
             self._stop.set()
