@@ -130,6 +130,25 @@ class TestNamedPipeRoundTrip(unittest.TestCase):
         finally:
             server.close()
 
+    def test_close_returns_when_the_server_thread_already_stopped(self) -> None:
+        """Regression: close() used an authenticated wake-up Client, which waited forever
+        for a challenge when the accept thread had already exited (hung CI for 20 min)."""
+        import threading
+        import time
+
+        server = ipc.PipeIpcServer(lambda cmd, arg: {"ok": True})
+        self.assertTrue(server.start())
+        server._stop.set()
+        with open(ipc.pipe_address(), "r+b", buffering=0):
+            pass  # let the accept loop see _stop and exit first
+        server._thread.join(timeout=2.0)
+        done = threading.Event()
+        t = threading.Thread(target=lambda: (server.close(), done.set()), daemon=True)
+        started = time.monotonic()
+        t.start()
+        self.assertTrue(done.wait(5.0), "close() hung")
+        self.assertLess(time.monotonic() - started, 3.0)
+
     def test_no_daemon_means_none(self) -> None:
         self.assertIsNone(ipc.send_ipc("status", timeout=0.3))
 

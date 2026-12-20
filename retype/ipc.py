@@ -160,14 +160,13 @@ class PipeIpcServer:
         self._stop.set()
         listener, self._listener = self._listener, None
         if listener is not None:
-            # accept() blocks in the pipe wait; a throwaway connection wakes it up.
+            # accept() blocks in the pipe wait. Opening the pipe raw (no handshake)
+            # wakes it and returns at once, even if the thread has already exited and
+            # nobody would ever answer an authenticated Client.
             try:
-                from multiprocessing.connection import Client
-
-                key = _read_pipe_key()
-                if key is not None:
-                    Client(self._address, family="AF_PIPE", authkey=key).close()
-            except Exception:
+                with open(self._address, "r+b", buffering=0):
+                    pass
+            except OSError:
                 pass
             try:
                 listener.close()
