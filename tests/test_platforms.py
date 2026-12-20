@@ -1,5 +1,6 @@
 """Cross-platform keycode mapping and layout ID parsing tests (macOS & Windows)."""
 
+import ctypes
 import unittest
 
 from retype.keycodes import (
@@ -589,6 +590,24 @@ class TestWindowsHookABI(unittest.TestCase):
             tapped.add(0x01)  # quick click entirely between two polls is not lost
             self.assertEqual([e.code for e in mon.read_nonblocking()], [BTN_LEFT])
             self.assertEqual(mon.read_nonblocking(), [])
+
+    def test_send_input_builds_a_valid_keyboard_input(self) -> None:
+        """Regression: dwExtraInfo is a c_size_t, so passing None raised TypeError and
+        crashed the daemon on the first correction it tried to type."""
+        from unittest import mock
+
+        pw, _ = _load_platform_win_for_abi_test()
+        kb = pw.WindowsVirtualKeyboard(key_delay_ms=0)
+        sent = []
+
+        def _fake_send(count, inp_ref, size):
+            sent.append(size)
+            return 1
+
+        with mock.patch.object(pw.user32, "SendInput", side_effect=_fake_send):
+            kb.send_backspaces(2)
+        self.assertEqual(len(sent), 4)  # 2 taps = 2 downs + 2 ups
+        self.assertTrue(all(size == ctypes.sizeof(pw.INPUT) for size in sent))
 
     def test_kbd_proc_guards_callnexthookex(self) -> None:
         from unittest import mock
