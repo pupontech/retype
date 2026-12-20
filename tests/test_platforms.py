@@ -541,44 +541,66 @@ class TestWindowsHookABI(unittest.TestCase):
         expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(ctypes.sizeof(pw.INPUT), expected_size)
 
-    def test_mouse_proc_fast_skips_mousemove_and_guards_callnexthookex(self) -> None:
+    def test_mouse_clicks_are_polled_without_a_mouse_hook(self) -> None:
         from unittest import mock
 
-        from retype.keycodes import BTN_LEFT
+        from retype.keycodes import BTN_LEFT, BTN_RIGHT
+
+        pw, _ = _load_platform_win_for_abi_test()
+        # A WH_MOUSE_LL hook in Python needs the GIL for every cursor move and
+        # stalls the pointer while the daemon is busy, so none must be installed.
+        self.assertFalse(hasattr(pw, "WH_MOUSE_LL"))
+        self.assertFalse(hasattr(pw.WindowsInputMonitor, "_mouse_proc"))
+
+        with mock.patch.object(pw.WindowsInputMonitor, "_start_hook_thread"):
+            mon = pw.WindowsInputMonitor()
+
+        held = set()
+        tapped = set()  # pressed and released since the previous poll
+
+        def _state(vk: int) -> int:
+            if vk in held:
+                return -0x8000
+            if vk in tapped:
+                tapped.discard(vk)
+                return 0x0001
+            return 0
+
+        with mock.patch.object(pw.user32, "GetAsyncKeyState", side_effect=_state):
+            self.assertEqual(mon.read_nonblocking(), [])
+
+            held.add(0x01)  # left button pressed: one BTN_LEFT down event
+            evs = mon.read_nonblocking()
+            self.assertEqual([(e.code, e.value, e.is_pointer) for e in evs], [(BTN_LEFT, 1, True)])
+
+            self.assertEqual(mon.read_nonblocking(), [])  # still held: no repeat
+
+            held.clear()
+            self.assertEqual(mon.read_nonblocking(), [])  # release emits nothing
+
+            held.add(0x02)  # right click is picked up by poll() too
+            evs, _ = mon.poll(timeout=0.05)
+            self.assertEqual([e.code for e in evs], [BTN_RIGHT])
+
+            held.clear()
+            evs, _ = mon.poll(timeout=0.03)  # idle poll times out empty
+            self.assertEqual(evs, [])
+
+            tapped.add(0x01)  # quick click entirely between two polls is not lost
+            self.assertEqual([e.code for e in mon.read_nonblocking()], [BTN_LEFT])
+            self.assertEqual(mon.read_nonblocking(), [])
+
+    def test_kbd_proc_guards_callnexthookex(self) -> None:
+        from unittest import mock
 
         pw, _ = _load_platform_win_for_abi_test()
 
         with mock.patch.object(pw.WindowsInputMonitor, "_start_hook_thread"):
             mon = pw.WindowsInputMonitor()
-        mon._h_mouse = 0xCAFE
+        mon._h_kbd = 0xBEEF
 
         with mock.patch.object(pw.user32, "CallNextHookEx", return_value=7) as m_next:
-            # WM_MOUSEMOVE (0x0200) must be fast-skipped without queueing
-            ret = mon._mouse_proc(0, 0x0200, 0x1_0000_0001)
-            self.assertEqual(ret, 7)
-            self.assertEqual(mon.read_nonblocking(), [])
-            m_next.assert_called_once_with(0xCAFE, 0, 0x0200, 0x1_0000_0001)
-
-            # WM_LBUTTONDOWN must enqueue BTN_LEFT
-            m_next.reset_mock()
-            ret = mon._mouse_proc(0, pw.WM_LBUTTONDOWN, 0x1_0000_0002)
-            self.assertEqual(ret, 7)
-            evs = mon.read_nonblocking()
-            self.assertEqual(len(evs), 1)
-            self.assertEqual(evs[0].code, BTN_LEFT)
-            self.assertTrue(evs[0].is_pointer)
-            m_next.assert_called_once_with(0xCAFE, 0, pw.WM_LBUTTONDOWN, 0x1_0000_0002)
-
-            # Even if queue.put raises, CallNextHookEx MUST still run
-            m_next.reset_mock()
-            with mock.patch.object(mon._queue, "put", side_effect=RuntimeError("boom")):
-                ret = mon._mouse_proc(0, pw.WM_LBUTTONDOWN, 0x1_0000_0003)
-            self.assertEqual(ret, 7)
-            m_next.assert_called_once_with(0xCAFE, 0, pw.WM_LBUTTONDOWN, 0x1_0000_0003)
-
-            # _kbd_proc must also still call CallNextHookEx on unexpected exception
-            m_next.reset_mock()
-            mon._h_kbd = 0xBEEF
+            # _kbd_proc must still call CallNextHookEx on unexpected exception
             with mock.patch.object(pw.ctypes, "cast", side_effect=RuntimeError("boom")):
                 ret = mon._kbd_proc(0, pw.WM_KEYDOWN, 0x1_0000_0004)
             self.assertEqual(ret, 7)

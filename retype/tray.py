@@ -1043,6 +1043,11 @@ class WindowsSystemTray(BaseTray):
                 WNDPROC = ctypes.WINFUNCTYPE(
                     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
                 )
+                # Typed private handle: untyped, ctypes rejects 64-bit lParam values with
+                # OverflowError, so every unhandled tray message raised in _wndproc.
+                def_window_proc = ctypes.WinDLL("user32").DefWindowProcW
+                def_window_proc.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                def_window_proc.restype = ctypes.c_ssize_t
 
                 class WNDCLASSEXW(ctypes.Structure):
                     _fields_ = [
@@ -1291,7 +1296,7 @@ class WindowsSystemTray(BaseTray):
                         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
                         user32.PostQuitMessage(0)
                         return 0
-                    return user32.DefWindowProcW(hwnd, msg_id, wparam, lparam)
+                    return def_window_proc(hwnd, msg_id, wparam, lparam)
 
                 wndproc_cb = WNDPROC(_wndproc)
                 hinst = kernel32.GetModuleHandleW(None)
