@@ -4356,8 +4356,14 @@ class RetypeDaemon:
             return
         from .autostart import is_autostart_enabled, is_autostart_supported, set_autostart
 
+        def _locked(fn):
+            def _wrapped(*args, **kwargs):
+                with self._ipc_lock:
+                    return fn(*args, **kwargs)
+            return _wrapped
+
         ctrl = TrayController(
-            get_state=lambda: {
+            get_state=_locked(lambda: {
                 "enabled": self.enabled,
                 "minor_typo_correction": self.config.minor_typo_correction,
                 "toggle_hotkey": self.config.toggle_hotkey,
@@ -4367,14 +4373,14 @@ class RetypeDaemon:
                 "switch_count": self._switch_count,
                 "autostart_supported": is_autostart_supported(),
                 "autostart_enabled": is_autostart_enabled(),
-            },
-            set_enabled=lambda v: self.set_enabled(v, source="tray"),
-            set_minor_typo_correction=self.set_minor_typo_correction,
-            set_toggle_hotkey=self.set_toggle_hotkey,
-            request_quit=self.request_quit,
+            }),
+            set_enabled=_locked(lambda v: self.set_enabled(v, source="tray")),
+            set_minor_typo_correction=_locked(self.set_minor_typo_correction),
+            set_toggle_hotkey=_locked(self.set_toggle_hotkey),
+            request_quit=_locked(self.request_quit),
             set_autostart=lambda v: set_autostart(v),
-            set_report_hotkey=self.set_report_hotkey,
-            set_auto_report_on_edit=self.set_auto_report_on_edit,
+            set_report_hotkey=_locked(self.set_report_hotkey),
+            set_auto_report_on_edit=_locked(self.set_auto_report_on_edit),
         )
         tray = create_tray(ctrl)
         if tray.start():
@@ -4453,24 +4459,25 @@ class RetypeDaemon:
             while self.running:
                 extra = [self._ipc_sock.fileno()] if self._ipc_sock else []
                 wait_timeout = poll_timeout
-                idle_ms = self.config.idle_correction_ms
-                if (
-                    idle_ms > 0
-                    and self._passthrough
-                    and self.enabled
-                    and not self._buf_poisoned
-                    and not self._word_idle_corrected
-                    and len(self._word_buf) >= 2
-                    and not self._held_keys
-                    and not self._held_mods
-                    and not self._held_shift
-                    and self._last_key_time > 0.0
-                ):
-                    remaining_s = (idle_ms / 1000.0) - (time.monotonic() - self._last_key_time)
-                    if remaining_s <= 0.0:
-                        self._try_idle_correction()
-                    else:
-                        wait_timeout = min(poll_timeout, max(0.02, remaining_s))
+                with self._ipc_lock:
+                    idle_ms = self.config.idle_correction_ms
+                    if (
+                        idle_ms > 0
+                        and self._passthrough
+                        and self.enabled
+                        and not self._buf_poisoned
+                        and not self._word_idle_corrected
+                        and len(self._word_buf) >= 2
+                        and not self._held_keys
+                        and not self._held_mods
+                        and not self._held_shift
+                        and self._last_key_time > 0.0
+                    ):
+                        remaining_s = (idle_ms / 1000.0) - (time.monotonic() - self._last_key_time)
+                        if remaining_s <= 0.0:
+                            self._try_idle_correction()
+                        else:
+                            wait_timeout = min(poll_timeout, max(0.02, remaining_s))
                 events, ready_extra = self.monitor.poll(extra_fds=extra, timeout=wait_timeout)
                 with self._ipc_lock:
                     if events:

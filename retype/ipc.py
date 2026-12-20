@@ -111,6 +111,7 @@ class PipeIpcServer:
         self._handler = handler
         self._address = address or pipe_address()
         self._listener = None
+        self._wrote_key = False
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
 
@@ -118,16 +119,26 @@ class PipeIpcServer:
         from multiprocessing.connection import Listener
 
         key = secrets.token_bytes(32)
+        listener = None
         try:
+            listener = Listener(self._address, family="AF_PIPE", authkey=key)
             key_path = pipe_key_path()
+            key_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = key_path.with_suffix(".tmp")
             tmp.write_bytes(key)
             os.replace(tmp, key_path)
-            self._listener = Listener(self._address, family="AF_PIPE", authkey=key)
         except Exception as exc:
-            log.warning("Could not start the control pipe: %s", exc)
+            if listener is not None:
+                try:
+                    listener.close()
+                except Exception:
+                    pass
             self._listener = None
+            self._wrote_key = False
+            log.warning("Could not start the control pipe: %s", exc)
             return False
+        self._listener = listener
+        self._wrote_key = True
         self._thread = threading.Thread(target=self._serve, name="retype-ipc", daemon=True)
         self._thread.start()
         return True
@@ -174,7 +185,9 @@ class PipeIpcServer:
                 pass
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.0)
-        try:
-            pipe_key_path().unlink()
-        except OSError:
-            pass
+        if self._wrote_key:
+            self._wrote_key = False
+            try:
+                pipe_key_path().unlink()
+            except OSError:
+                pass

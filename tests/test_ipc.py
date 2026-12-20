@@ -21,6 +21,21 @@ class TestIpcHelpers(unittest.TestCase):
     def test_pipe_address_is_a_local_named_pipe(self) -> None:
         self.assertTrue(ipc.pipe_address().startswith("\\\\.\\pipe\\retype-"))
 
+    def test_failed_start_does_not_clobber_existing_key(self) -> None:
+        existing_key = b"existing-live-key-0123456789abcd"
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "ipc.key"
+            key_path.write_bytes(existing_key)
+            with (
+                mock.patch.object(ipc, "pipe_key_path", return_value=key_path),
+                mock.patch("multiprocessing.connection.Listener", side_effect=OSError("pipe busy")),
+            ):
+                server = ipc.PipeIpcServer(lambda cmd, arg: {"ok": True})
+                self.assertFalse(server.start())
+                server.close()
+            self.assertTrue(key_path.exists())
+            self.assertEqual(key_path.read_bytes(), existing_key)
+
 
 @unittest.skipUnless(sys.platform == "win32", "named pipes are Windows-only")
 class TestNamedPipeRoundTrip(unittest.TestCase):
