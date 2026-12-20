@@ -508,7 +508,7 @@ if sys.platform == "win32":
             flags = KEYEVENTF_KEYUP if key_up else 0
             inp = INPUT(
                 type=INPUT_KEYBOARD,
-                u=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)),
+                u=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
             )
             user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
