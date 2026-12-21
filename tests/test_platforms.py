@@ -601,13 +601,12 @@ class TestWindowsHookABI(unittest.TestCase):
         sent = []
 
         def _fake_send(count, inp_ref, size):
-            sent.append(size)
-            return 1
+            sent.append((count, size))
+            return count
 
         with mock.patch.object(pw.user32, "SendInput", side_effect=_fake_send):
             kb.send_backspaces(2)
-        self.assertEqual(len(sent), 4)  # 2 taps = 2 downs + 2 ups
-        self.assertTrue(all(size == ctypes.sizeof(pw.INPUT) for size in sent))
+        self.assertEqual(sent, [(4, ctypes.sizeof(pw.INPUT))])
 
     def test_kbd_proc_guards_callnexthookex(self) -> None:
         from unittest import mock

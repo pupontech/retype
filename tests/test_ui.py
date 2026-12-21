@@ -231,7 +231,10 @@ class TestUiThemeAndHelpers(unittest.TestCase):
 
     def test_send_ipc_returns_none_when_socket_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch("retype.ipc.control_socket_path", return_value=Path(tmpdir) / "missing.sock"):
+            with (
+                mock.patch("retype.ipc.uses_named_pipe", return_value=False),
+                mock.patch("retype.ipc.control_socket_path", return_value=Path(tmpdir) / "missing.sock"),
+            ):
                 self.assertIsNone(send_ipc("status", timeout=0.1))
 
 

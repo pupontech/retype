@@ -757,6 +757,31 @@ class RetypeDaemon:
         )
         return True
 
+    def _replace_batch(
+        self,
+        delete_count: int,
+        keys: List[KeyStroke],
+        trigger: Optional[KeyStroke],
+        rollover: List[KeyStroke],
+        target_layout: Optional[str] = None,
+    ) -> Tuple[bool, List[KeyStroke]]:
+        # Keep the original text intact until Windows confirms the layout.
+        # Keys typed during the switch are already visible in the editor.
+        if target_layout and not self.layout_mgr.switch_to(
+            target_layout, self.vkbd.send_switch_layout,
+            timeout_ms=self.config.switch_timeout_ms,
+            settle_ms=self.config.switch_settle_ms,
+        ):
+            return False, rollover
+        for ev in self.monitor.read_nonblocking():
+            if not self._consume_rollover_event(ev, rollover):
+                return False, []
+        if self._held_shift or self._held_mods:
+            return False, []
+        suffix = ([trigger] if trigger else []) + rollover
+        ok = self.vkbd.replace_batch(delete_count + len(suffix), keys + suffix)
+        return ok, rollover
+
     def _perform_typo_replace_passive(
         self,
         delete_count: int,
@@ -772,6 +797,11 @@ class RetypeDaemon:
         )
         if not ok_to_proceed:
             return False, []
+
+        if hasattr(self.vkbd, "replace_batch"):
+            return self._replace_batch(
+                delete_count, new_keys, trigger, rollover_keys
+            )
 
         grabbed_events: List[RawKeyEvent] = []
         trailing_keys: List[KeyStroke] = []
@@ -1765,8 +1795,9 @@ class RetypeDaemon:
                 if not self._consume_rollover_event(ev, rollover_keys):
                     return False, rollover_keys, False
 
+        batch = hasattr(self.vkbd, "replace_batch")
         wait_keys: Set[int] = set(self._held_shift)
-        if trigger is not None and trigger.code in self._held_keys:
+        if not batch and trigger is not None and trigger.code in self._held_keys:
             wait_keys.add(trigger.code)
         if wait_keys:
             deadline = time.monotonic() + 0.09
@@ -1780,7 +1811,8 @@ class RetypeDaemon:
         can_grab_while_held = bool(getattr(self.monitor, "can_grab_while_keys_held", False))
 
         if (
-            self._held_keys
+            not batch
+            and self._held_keys
             and not can_grab_while_held
             and not (self._held_keys & NON_SHIFT_MODIFIERS)
         ):
@@ -1912,6 +1944,12 @@ class RetypeDaemon:
         )
         if not ok_to_proceed:
             return False, []
+
+        if hasattr(self.vkbd, "replace_batch"):
+            return self._replace_batch(
+                len(keys) if delete_count is None else delete_count,
+                keys, trigger, rollover_keys, target_layout
+            )
 
         grabbed_events: List[RawKeyEvent] = []
         atomic_grab = False
