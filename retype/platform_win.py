@@ -504,50 +504,48 @@ if sys.platform == "win32":
         def __init__(self, key_delay_ms: float = 3.0) -> None:
             self.key_delay = max(0.0, key_delay_ms / 1000.0)
 
-        def _send_vk(self, vk: int, key_up: bool = False) -> None:
-            flags = KEYEVENTF_KEYUP if key_up else 0
-            inp = INPUT(
-                type=INPUT_KEYBOARD,
-                u=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
-            )
-            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        def replace_batch(self, count: int, keys: List[KeyStroke]) -> bool:
+            """Send the entire edit as one non-interleavable Win32 input sequence."""
+            events = []
+
+            def add(vk: int, up: bool = False) -> None:
+                flags = KEYEVENTF_KEYUP if up else 0
+                events.append(INPUT(type=INPUT_KEYBOARD, u=_INPUT_UNION(
+                    ki=KEYBDINPUT(wVk=vk, dwFlags=flags, dwExtraInfo=0)
+                )))
+
+            for _ in range(count):
+                add(EVDEV_TO_VK[KEY_BACKSPACE])
+                add(EVDEV_TO_VK[KEY_BACKSPACE], True)
+            shifted = False
+            for key in keys:
+                vk = EVDEV_TO_VK.get(key.code)
+                if vk is None:
+                    return False
+                if shifted != key.shift:
+                    add(EVDEV_TO_VK[KEY_LEFTSHIFT], shifted)
+                    shifted = key.shift
+                add(vk)
+                add(vk, True)
+            if shifted:
+                add(EVDEV_TO_VK[KEY_LEFTSHIFT], True)
+            if not events:
+                return True
+            batch = (INPUT * len(events))(*events)
+            return user32.SendInput(len(batch), batch, ctypes.sizeof(INPUT)) == len(batch)
 
         def tap(self, evdev_code: int, delay: Optional[float] = None) -> None:
-            vk = EVDEV_TO_VK.get(evdev_code)
-            if vk is None:
-                return
-            d = self.key_delay if delay is None else delay
-            self._send_vk(vk, False)
-            if d > 0:
-                time.sleep(d)
-            self._send_vk(vk, True)
-            if d > 0:
-                time.sleep(d)
+            self.replace_batch(0, [KeyStroke(evdev_code, False)])
 
         def send_backspaces(self, count: int) -> None:
-            for _ in range(count):
-                self.tap(KEY_BACKSPACE)
+            self.replace_batch(count, [])
 
         def send_switch_layout(self, method: str = "win32_hkl") -> None:
             # Direct HKL switching happens in WindowsLayoutManager.switch_to
             pass
 
         def replay_keystrokes(self, keys: List[KeyStroke]) -> None:
-            shift_held = False
-            try:
-                for ks in keys:
-                    if ks.shift and not shift_held:
-                        self._send_vk(EVDEV_TO_VK[KEY_LEFTSHIFT], False)
-                        time.sleep(max(self.key_delay, 0.002))
-                        shift_held = True
-                    elif not ks.shift and shift_held:
-                        self._send_vk(EVDEV_TO_VK[KEY_LEFTSHIFT], True)
-                        time.sleep(max(self.key_delay, 0.002))
-                        shift_held = False
-                    self.tap(ks.code)
-            finally:
-                if shift_held:
-                    self._send_vk(EVDEV_TO_VK[KEY_LEFTSHIFT], True)
+            self.replace_batch(0, keys)
 
         def close(self) -> None:
             pass
