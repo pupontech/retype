@@ -2132,6 +2132,16 @@ class LanguageDetector:
                     ctx_lm = ContextGRULM(ctx_path, lang)
                     self._ctx_resolvers[layout] = ContextTypoResolver(layout, ctx_lm, typo_eng)
 
+    def warm_typo_indexes(self) -> None:
+        """Build the lazy skip-bigram indexes before OS input hooks are installed.
+
+        ``SkipBigramIndex`` loads the wordfreq vocabulary and builds ~100k postings in
+        pure Python. Doing that on the first Space holds the GIL for ~1.5s per layout,
+        which stalls a low-level keyboard hook and freezes typing system-wide.
+        """
+        for engine in self._typo_engines.values():
+            engine.index
+
     @staticmethod
     def _build_prefix_sets(
         lang: str,

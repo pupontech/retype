@@ -265,6 +265,9 @@ class RetypeDaemon:
             else LanguageDetector(min_word_length=config.min_word_length)
         )
         if layout_mgr is None or monitor is None or vkbd is None:
+            if config.minor_typo_correction:
+                log.info("Building typo search indexes before installing input hooks")
+                self.detector.warm_typo_indexes()
             p_layout, p_monitor, p_vkbd = create_platform_backends(config)
             self.layout_mgr = layout_mgr if layout_mgr is not None else p_layout
             self.monitor = monitor if monitor is not None else p_monitor
