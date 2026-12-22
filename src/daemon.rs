@@ -14,9 +14,10 @@ use crate::keycodes::{
     is_universal_trigger, render_keystrokes, string_to_keystrokes, KeyStroke, Layout,
     KEY_BACKSPACE, KEY_RIGHTSHIFT,
 };
+use crate::tray::{TrayController, TrayHandle, TrayState};
 use crate::update_check::{
     fetch_latest_version, format_update_toast, is_newer_version, is_update_check_disabled_by_env,
-    DEFAULT_DOWNLOAD_URL, UPDATE_CHECK_INTERVAL_S, UPDATE_CHECK_STARTUP_DELAY_S,
+    open_download_url, DEFAULT_DOWNLOAD_URL, UPDATE_CHECK_INTERVAL_S, UPDATE_CHECK_STARTUP_DELAY_S,
 };
 
 #[derive(serde::Serialize, Clone)]
@@ -501,6 +502,83 @@ impl RetypeDaemon {
         let mut backend = LinuxBackend { vkbd, layout_mgr, kb_names };
         self.start_update_checker();
 
+        // Start native Linux StatusNotifierItem tray icon
+        let tray_enabled_flag = Arc::new(AtomicBool::new(self.enabled));
+        let tray_typos_flag = Arc::new(AtomicBool::new(self.config.minor_typo_correction));
+        let tray_running = Arc::clone(&self.running);
+        let tray_state_arc = Arc::clone(&self.usage_state);
+        let tray_hotkey = Arc::new(Mutex::new(self.config.toggle_hotkey.clone()));
+        let mut tray = if self.config.tray_enabled {
+            let ef_get = Arc::clone(&tray_enabled_flag);
+            let tf_get = Arc::clone(&tray_typos_flag);
+            let st_get = Arc::clone(&tray_state_arc);
+            let hk_get = Arc::clone(&tray_hotkey);
+            let ef_set = Arc::clone(&tray_enabled_flag);
+            let tf_set = Arc::clone(&tray_typos_flag);
+            let hk_set = Arc::clone(&tray_hotkey);
+            let run_quit = Arc::clone(&tray_running);
+            let st_open = Arc::clone(&tray_state_arc);
+            let st_chk = Arc::clone(&tray_state_arc);
+            let ctrl = TrayController {
+                get_state: Arc::new(move || {
+                    let st = st_get.lock().unwrap();
+                    let latest = st.latest_known_version.clone();
+                    let upd = !latest.is_empty() && is_newer_version(&latest, Some(VERSION));
+                    TrayState {
+                        enabled: ef_get.load(Ordering::SeqCst),
+                        minor_typo_correction: tf_get.load(Ordering::SeqCst),
+                        toggle_hotkey: hk_get.lock().unwrap().clone(),
+                        layout: "us".to_string(),
+                        update_available: upd,
+                        latest_version: latest,
+                        ..Default::default()
+                    }
+                }),
+                set_enabled: Arc::new(move |v| ef_set.store(v, Ordering::SeqCst)),
+                set_minor_typo_correction: Arc::new(move |v| tf_set.store(v, Ordering::SeqCst)),
+                set_toggle_hotkey: Arc::new(move |hk: &str| *hk_set.lock().unwrap() = hk.to_string()),
+                request_quit: Arc::new(move || {
+                    run_quit.store(false, Ordering::SeqCst);
+                    GLOBAL_STOP.store(true, Ordering::SeqCst);
+                }),
+                set_autostart: None,
+                open_accessibility_settings: None,
+                set_report_hotkey: None,
+                set_auto_report_on_edit: None,
+                open_update_url: Some(Arc::new(move || {
+                    let url = st_open.lock().unwrap().latest_download_url.clone();
+                    open_download_url(if url.is_empty() { None } else { Some(&url) });
+                })),
+                check_for_updates: Some(Arc::new(move || {
+                    let st_c = Arc::clone(&st_chk);
+                    thread::spawn(move || {
+                        let res = fetch_latest_version(None, 5.0, None);
+                        if res.ok {
+                            let mut st = st_c.lock().unwrap();
+                            st.latest_known_version = res.latest_version.clone();
+                            st.latest_download_url = res.download_url.clone();
+                            let _ = st.save(None);
+                            let msg = if res.update_available {
+                                format_update_toast(&res.latest_version, Some(VERSION), None, None)
+                            } else {
+                                format!("Retype v{VERSION} is up to date.")
+                            };
+                            send_desktop_notification("retype", &msg);
+                        }
+                    });
+                })),
+            };
+            let mut handle = TrayHandle::new(Arc::new(ctrl));
+            if handle.start() {
+                eprintln!("[INFO] Taskbar tray icon active");
+                Some(handle)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         eprintln!(
             "[INFO] retype (Rust v{VERSION}) started | layout={} | model={} | keyboards={:?}",
             backend.current_layout().as_str(),
@@ -510,15 +588,39 @@ impl RetypeDaemon {
 
         install_signal_handlers();
         while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
+            // Sync any tray toggle changes back into daemon state
+            let te = tray_enabled_flag.load(Ordering::SeqCst);
+            if te != self.enabled {
+                self.enabled = te;
+                self.clear_word();
+                if let Some(ref mut t) = tray {
+                    t.refresh();
+                }
+            }
+            let tt = tray_typos_flag.load(Ordering::SeqCst);
+            if tt != self.config.minor_typo_correction {
+                self.config.minor_typo_correction = tt;
+                let _ = self.config.save();
+            }
             let (events, ipc_ready) = monitor.poll_events(Some(listener.as_raw_fd()), 100);
             for ev in events {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+                tray_enabled_flag.store(self.enabled, Ordering::SeqCst);
             }
             if ipc_ready {
                 let lay = backend.current_layout();
                 let kbs = backend.keyboard_names();
                 self.handle_ipc(&listener, lay, &kbs);
+                tray_enabled_flag.store(self.enabled, Ordering::SeqCst);
+                tray_typos_flag.store(self.config.minor_typo_correction, Ordering::SeqCst);
+                if let Some(ref mut t) = tray {
+                    t.refresh();
+                }
             }
+        }
+
+        if let Some(ref mut t) = tray {
+            t.stop();
         }
 
         let _ = std::fs::remove_file(control_socket_path());

@@ -522,12 +522,126 @@ mod linux_tray {
 
     const LINUX_ICON_SIZES: [usize; 4] = [16, 24, 32, 48];
 
+    struct KsniRetypeTray {
+        ctrl: Arc<TrayController>,
+        icons_active: Vec<ksni::Icon>,
+        icons_paused: Vec<ksni::Icon>,
+    }
+
+    impl ksni::Tray for KsniRetypeTray {
+        fn id(&self) -> String {
+            "retype".into()
+        }
+
+        fn title(&self) -> String {
+            "retype".into()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::ApplicationStatus
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            if (self.ctrl.get_state)().enabled {
+                self.icons_active.clone()
+            } else {
+                self.icons_paused.clone()
+            }
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            let st = (self.ctrl.get_state)();
+            let sub = format!(
+                "{} · {}",
+                if st.enabled { "Active" } else { "Paused" },
+                toggle_hotkey_label(&st.toggle_hotkey)
+            );
+            ksni::ToolTip {
+                title: "retype".into(),
+                description: sub,
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.ctrl.handle_menu_action(ID_TOGGLE_ENABLED);
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::*;
+            let st = (self.ctrl.get_state)();
+            let entries = build_menu_entries(&self.ctrl, &st);
+            let mut items: Vec<MenuItem<Self>> = Vec::with_capacity(entries.len());
+            for e in entries {
+                if e.is_separator {
+                    items.push(MenuItem::Separator);
+                } else if !e.children.is_empty() {
+                    let sub_items: Vec<MenuItem<Self>> = e
+                        .children
+                        .into_iter()
+                        .map(|c| {
+                            let cid = c.id;
+                            CheckmarkItem {
+                                label: c.label,
+                                enabled: c.enabled,
+                                checked: c.checked.unwrap_or(false),
+                                activate: Box::new(move |this: &mut Self| {
+                                    this.ctrl.handle_menu_action(cid);
+                                }),
+                                ..Default::default()
+                            }
+                            .into()
+                        })
+                        .collect();
+                    items.push(
+                        SubMenu {
+                            label: e.label,
+                            enabled: e.enabled,
+                            submenu: sub_items,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                } else if let Some(checked) = e.checked {
+                    let eid = e.id;
+                    items.push(
+                        CheckmarkItem {
+                            label: e.label,
+                            enabled: e.enabled,
+                            checked,
+                            activate: Box::new(move |this: &mut Self| {
+                                this.ctrl.handle_menu_action(eid);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                } else {
+                    let eid = e.id;
+                    items.push(
+                        StandardItem {
+                            label: e.label,
+                            enabled: e.enabled,
+                            activate: Box::new(move |this: &mut Self| {
+                                this.ctrl.handle_menu_action(eid);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
+            items
+        }
+    }
+
     pub struct LinuxTray {
         ctrl: Arc<TrayController>,
         started: bool,
         revision: u32,
         icons_active: Vec<(usize, Vec<u8>)>,
         icons_paused: Vec<(usize, Vec<u8>)>,
+        ksni_handle: Option<ksni::blocking::Handle<KsniRetypeTray>>,
     }
 
     impl LinuxTray {
@@ -546,6 +660,7 @@ mod linux_tray {
                 revision: 1,
                 icons_active,
                 icons_paused,
+                ksni_handle: None,
             }
         }
 
@@ -575,13 +690,46 @@ mod linux_tray {
             {
                 return false;
             }
-            self.started = true;
-            true
+            let active_icons: Vec<ksni::Icon> = self
+                .icons_active
+                .iter()
+                .map(|(sz, data)| ksni::Icon {
+                    width: *sz as i32,
+                    height: *sz as i32,
+                    data: data.clone(),
+                })
+                .collect();
+            let paused_icons: Vec<ksni::Icon> = self
+                .icons_paused
+                .iter()
+                .map(|(sz, data)| ksni::Icon {
+                    width: *sz as i32,
+                    height: *sz as i32,
+                    data: data.clone(),
+                })
+                .collect();
+            let tray = KsniRetypeTray {
+                ctrl: Arc::clone(&self.ctrl),
+                icons_active: active_icons,
+                icons_paused: paused_icons,
+            };
+            use ksni::blocking::TrayMethods;
+            match tray.spawn() {
+                Ok(handle) => {
+                    self.ksni_handle = Some(handle);
+                    self.started = true;
+                    true
+                }
+                Err(_) => false,
+            }
         }
 
         fn refresh(&mut self) {
             if self.started {
                 self.revision = self.revision.wrapping_add(1);
+                if let Some(ref h) = self.ksni_handle {
+                    h.update(|_| {});
+                }
             }
         }
 
@@ -621,6 +769,9 @@ mod linux_tray {
         fn pump(&mut self) {}
 
         fn stop(&mut self) {
+            if let Some(h) = self.ksni_handle.take() {
+                h.shutdown();
+            }
             self.started = false;
         }
     }
