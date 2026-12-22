@@ -174,4 +174,5 @@ fn golden_detector_parity_report() {
         eprintln!("{d}");
     }
     assert_eq!(fp_on_keep, 0, "False positives on keep cases!");
+    assert_eq!(exact, cases.len(), "Expected 100% golden parity!");
 }

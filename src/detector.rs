@@ -207,8 +207,79 @@ impl LanguageDetector {
         (score, lm, z)
     }
 
-    /// Detect wrong keyboard layout on a completed word.
+    /// Detect wrong keyboard layout on a completed word (delegates to full `detector_switch`).
     pub fn detect(
+        &self,
+        keys: &[KeyStroke],
+        current_layout: Layout,
+        enabled_layouts: &[Layout],
+    ) -> Option<SwitchDecision> {
+        self.detect_switch(keys, current_layout, enabled_layouts, 0)
+    }
+
+    /// Live mid-word layout detection on a partial prefix (delegates to full `detector_switch`).
+    pub fn detect_mid_word(
+        &self,
+        keys: &[KeyStroke],
+        current_layout: Layout,
+        enabled_layouts: &[Layout],
+    ) -> Option<SwitchDecision> {
+        self.detect_prefix(keys, current_layout, enabled_layouts, 0)
+    }
+
+    /// Full neural + keyboard-aware minor typo correction (delegates to `detector_typo`).
+    pub fn suggest_minor_typo(
+        &self,
+        keys: &[KeyStroke],
+        layout: Layout,
+        prev_words: &[String],
+    ) -> Option<TypoDecision> {
+        crate::detector_typo::suggest_minor_typo_extended(self, keys, layout, prev_words)
+    }
+
+    /// Detect missing-space typos (delegates to full `detector_space_ctx`).
+    pub fn suggest_missing_space_typo(&self, keys: &[KeyStroke], layout: Layout) -> Option<TypoDecision> {
+        crate::detector_space_ctx::suggest_missing_space_typo(self, keys, layout)
+    }
+
+    /// Detect space-shift / accidental-space merge typos across two adjacent tokens.
+    pub fn suggest_space_shift_typo(
+        &self,
+        prev_keys: &[KeyStroke],
+        cur_keys: &[KeyStroke],
+        layout: Layout,
+        prev_context_words: &[String],
+    ) -> Option<TypoDecision> {
+        crate::detector_space_ctx::suggest_space_shift_typo(
+            self,
+            prev_keys,
+            cur_keys,
+            layout,
+            prev_context_words,
+            false,
+        )
+    }
+
+    /// Detect contextual real-word / lookahead / trigram typos across `(prev_keys, cur_keys)`.
+    pub fn suggest_context_typo(
+        &self,
+        prev_keys: &[KeyStroke],
+        cur_keys: &[KeyStroke],
+        layout: Layout,
+        prev_context_words: &[String],
+    ) -> Option<(TypoDecision, bool)> {
+        crate::detector_space_ctx::suggest_context_typo(
+            self,
+            prev_keys,
+            cur_keys,
+            layout,
+            prev_context_words,
+            &[],
+        )
+    }
+
+    #[allow(dead_code)]
+    fn _detect_legacy(
         &self,
         keys: &[KeyStroke],
         current_layout: Layout,
@@ -291,8 +362,8 @@ impl LanguageDetector {
         None
     }
 
-    /// Live mid-word layout detection on a partial prefix (len >= 4).
-    pub fn detect_mid_word(
+    #[allow(dead_code)]
+    fn _detect_mid_word_legacy(
         &self,
         keys: &[KeyStroke],
         current_layout: Layout,
@@ -349,8 +420,8 @@ impl LanguageDetector {
         None
     }
 
-    /// Neural + keyboard-aware minor typo correction (TypoMLP + SkipBigramIndex + ContextGRU).
-    pub fn suggest_minor_typo(
+    #[allow(dead_code)]
+    fn _suggest_minor_typo_legacy(
         &self,
         keys: &[KeyStroke],
         layout: Layout,
@@ -671,8 +742,8 @@ impl LanguageDetector {
         None
     }
 
-    /// Detect missing-space typos (e.g. `inyour` -> `in your`, `theagentmail` -> `the agentmail`).
-    pub fn suggest_missing_space_typo(&self, keys: &[KeyStroke], layout: Layout) -> Option<TypoDecision> {
+    #[allow(dead_code)]
+    fn _suggest_missing_space_typo_legacy(&self, keys: &[KeyStroke], layout: Layout) -> Option<TypoDecision> {
         let raw = render_keystrokes(keys, layout);
         if raw.is_empty() || is_url_or_code_token(&raw) {
             return None;

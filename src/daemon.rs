@@ -83,6 +83,8 @@ pub struct RetypeDaemon {
     idle_corrected: bool,
     last_key_at: Option<Instant>,
     prev_words: VecDeque<String>,
+    /// Previous completed word `(keys, trigger, layout)` for space-shift & contextual lookahead typos.
+    prev_word_entry: Option<(Vec<KeyStroke>, KeyStroke, Layout)>,
     /// Up to 2 recent short/ambiguous words `(keys, trigger, layout)` eligible for prefix back-correction
     /// when the following word confirms a layout switch (e.g. `מם ן dstill` -> `no i still`).
     prev_ambig_words: VecDeque<(Vec<KeyStroke>, KeyStroke, Layout)>,
@@ -129,6 +131,7 @@ impl RetypeDaemon {
             idle_corrected: false,
             last_key_at: None,
             prev_words: VecDeque::with_capacity(8),
+            prev_word_entry: None,
             prev_ambig_words: VecDeque::with_capacity(3),
             held_shift: false,
             held_non_shift_mod: false,
@@ -700,42 +703,111 @@ impl RetypeDaemon {
                 }
 
                 if self.config.minor_typo_correction {
-                    // Check accidental-space merge with previous 1-char word (e.g. 'i f' -> 'if', 't hing' -> 'thing')
-                    if let Some((prev_keys, prev_trig, prev_lay)) = self.prev_ambig_words.back() {
-                        if *prev_lay == cur_layout && prev_keys.len() == 1 && prev_trig.code == KEY_SPACE {
-                            let prev_txt = render_keystrokes(prev_keys, cur_layout);
-                            let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
-                            if let Some(merged) = self.detector.suggest_space_merge(&prev_txt, &cur_txt, cur_layout) {
-                                if let Some(new_keys) = string_to_keystrokes(&merged, cur_layout) {
-                                    let del_len = prev_keys.len() + 1 + self.word_buf.len();
-                                    let released = backend.release_all_held();
-                                    let held_mods: Vec<u16> = released
-                                        .into_iter()
-                                        .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
-                                        .collect();
-                                    thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
-                                    backend.send_backspaces(del_len);
-                                    backend.send_keystrokes(&new_keys);
-                                    for &mc in &held_mods {
-                                        backend.forward_raw(mc, 1);
+                    let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
+
+                    // 1) Space-shift & accidental-space merge across (prev_word, cur_word)
+                    //    (e.g. `i f -> if`, `t hing -> thing`, `th ecat -> the cat`, `that 's -> that's`, `can t -> can't`)
+                    if let Some((prev_keys, prev_trig, prev_lay)) = self.prev_word_entry.clone() {
+                        if prev_lay == cur_layout && prev_trig.code == KEY_SPACE {
+                            let prev_ctx = if prev_vec.len() > 1 {
+                                &prev_vec[..prev_vec.len() - 1]
+                            } else {
+                                &[]
+                            };
+                            let space_fix = self
+                                .detector
+                                .suggest_space_shift_typo(&prev_keys, &self.word_buf, cur_layout, prev_ctx)
+                                .or_else(|| {
+                                    let prev_txt = render_keystrokes(&prev_keys, cur_layout);
+                                    let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
+                                    self.detector
+                                        .suggest_space_merge(&prev_txt, &cur_txt, cur_layout)
+                                        .map(|m| crate::detector::TypoDecision {
+                                            layout: cur_layout,
+                                            from_text: format!("{prev_txt} {cur_txt}"),
+                                            to_text: m,
+                                            kind: "space".to_string(),
+                                            reason: "typo:space(merge)".to_string(),
+                                        })
+                                });
+                            if let Some(td) = space_fix {
+                                if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
+                                    if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
+                                        let del_len = prev_keys.len() + 1 + self.word_buf.len();
+                                        let released = backend.release_all_held();
+                                        let held_mods: Vec<u16> = released
+                                            .into_iter()
+                                            .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                            .collect();
+                                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                        backend.send_backspaces(del_len);
+                                        backend.send_keystrokes(&new_keys);
+                                        for &mc in &held_mods {
+                                            backend.forward_raw(mc, 1);
+                                        }
+                                        if !held_mods.is_empty() {
+                                            thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                        }
+                                        backend.forward_raw(trigger_ks.code, 1);
+                                        self.record_switch(cur_layout, cur_layout, &td.from_text, &td.to_text, &td.reason);
+                                        self.last_typo_fix = Some((td.from_text.clone(), td.to_text.clone(), Instant::now()));
+                                        self.typo_bs_count = 0;
+                                        eprintln!("[INFO] Space-shift fix [{}] ({}): {:?} -> {:?}", cur_layout.as_str(), td.reason, td.from_text, td.to_text);
+                                        self.prev_ambig_words.clear();
+                                        self.prev_word_entry = None;
+                                        self.push_prev_word(td.to_text);
+                                        self.clear_word();
+                                        return;
                                     }
-                                    if !held_mods.is_empty() {
-                                        thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                }
+                            }
+
+                            // 2) Contextual real-word / lookahead / trigram typo fix (e.g. `where ware you -> where are you`)
+                            if let Some((td, replaces_prev)) =
+                                self.detector.suggest_context_typo(&prev_keys, &self.word_buf, cur_layout, prev_ctx)
+                            {
+                                if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
+                                    let replace_str = if replaces_prev {
+                                        let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
+                                        format!("{} {cur_txt}", td.to_text)
+                                    } else {
+                                        td.to_text.clone()
+                                    };
+                                    let del_len = if replaces_prev {
+                                        prev_keys.len() + 1 + self.word_buf.len()
+                                    } else {
+                                        self.word_buf.len()
+                                    };
+                                    if let Some(new_keys) = string_to_keystrokes(&replace_str, cur_layout) {
+                                        let released = backend.release_all_held();
+                                        let held_mods: Vec<u16> = released
+                                            .into_iter()
+                                            .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                            .collect();
+                                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                        backend.send_backspaces(del_len);
+                                        backend.send_keystrokes(&new_keys);
+                                        for &mc in &held_mods {
+                                            backend.forward_raw(mc, 1);
+                                        }
+                                        if !held_mods.is_empty() {
+                                            thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                        }
+                                        backend.forward_raw(trigger_ks.code, 1);
+                                        self.record_switch(cur_layout, cur_layout, &td.from_text, &td.to_text, &td.reason);
+                                        self.last_typo_fix = Some((td.from_text.clone(), td.to_text.clone(), Instant::now()));
+                                        self.typo_bs_count = 0;
+                                        eprintln!("[INFO] Context typo fix [{}] ({}): {:?} -> {:?}", cur_layout.as_str(), td.reason, td.from_text, td.to_text);
+                                        self.prev_ambig_words.clear();
+                                        self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
+                                        self.push_prev_word(td.to_text);
+                                        self.clear_word();
+                                        return;
                                     }
-                                    backend.forward_raw(trigger_ks.code, 1);
-                                    let from_pair = format!("{prev_txt} {cur_txt}");
-                                    self.record_switch(cur_layout, cur_layout, &from_pair, &merged, "typo:space(merge)");
-                                    eprintln!("[INFO] Space-merge fix [{}]: {:?} -> {:?}", cur_layout.as_str(), from_pair, merged);
-                                    self.prev_ambig_words.clear();
-                                    self.push_prev_word(merged);
-                                    self.clear_word();
-                                    return;
                                 }
                             }
                         }
                     }
-
-                    let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
                     let typo = self
                         .detector
                         .suggest_minor_typo(&self.word_buf, cur_layout, &prev_vec)
@@ -784,6 +856,13 @@ impl RetypeDaemon {
                     }
                 }
 
+                // Track previous word for space-shift & contextual lookahead/trigram fixes
+                if code == KEY_SPACE {
+                    self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
+                } else {
+                    self.prev_word_entry = None;
+                }
+
                 // Track short/ambiguous words (len <= 3) for potential prefix back-correction
                 if code == KEY_SPACE && self.word_buf.len() <= 3 {
                     if self.prev_ambig_words.len() >= 2 {
@@ -805,6 +884,7 @@ impl RetypeDaemon {
         if is_reset_key(code) {
             self.clear_word();
             self.prev_words.clear();
+            self.prev_word_entry = None;
             self.prev_ambig_words.clear();
             self.last_space_at = None;
             backend.forward_raw(code, val);
