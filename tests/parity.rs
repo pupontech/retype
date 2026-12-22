@@ -213,3 +213,22 @@ fn silent_e_ing_orthographic_fixes_and_guards() {
         );
     }
 }
+
+#[test]
+fn space_shift_fixes_o_nthe_and_roundtrips_space_keystrokes() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let k1 = string_to_keystrokes("o", Layout::Us).unwrap();
+    let k2 = string_to_keystrokes("nthe", Layout::Us).unwrap();
+    let prev: Vec<String> = ["also", "ptal"].iter().map(|s| s.to_string()).collect();
+    let td = det
+        .suggest_space_shift_typo(&k1, &k2, Layout::Us, &prev)
+        .expect("Expected 'o nthe' -> 'on the'");
+    assert_eq!(td.to_text, "on the");
+    // Multi-word replacements MUST convert back to keystrokes (with KEY_SPACE) so the daemon replays them!
+    let replay = string_to_keystrokes(&td.to_text, Layout::Us)
+        .expect("string_to_keystrokes must support spaces in multi-word fixes");
+    assert_eq!(retype::keycodes::render_keystrokes(&replay, Layout::Us), "on the");
+    let he_replay = string_to_keystrokes("שלום עולם", Layout::Il)
+        .expect("string_to_keystrokes must support spaces in Hebrew multi-word fixes");
+    assert_eq!(retype::keycodes::render_keystrokes(&he_replay, Layout::Il), "שלום עולם");
+}

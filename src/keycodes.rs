@@ -321,7 +321,9 @@ pub fn is_layout_sensitive_key(code: u16, from: Layout, to: Layout) -> bool {
 pub fn render_keystrokes(keys: &[KeyStroke], layout: Layout) -> String {
     let mut out = String::with_capacity(keys.len() * 2);
     for ks in keys {
-        if let Some((lo, hi)) = map_key(ks.code, layout) {
+        if ks.code == KEY_SPACE {
+            out.push(' ');
+        } else if let Some((lo, hi)) = map_key(ks.code, layout) {
             out.push(if ks.shift { hi } else { lo });
         }
     }
@@ -330,6 +332,7 @@ pub fn render_keystrokes(keys: &[KeyStroke], layout: Layout) -> String {
 
 pub fn string_to_keystrokes(text: &str, layout: Layout) -> Option<Vec<KeyStroke>> {
     let mut rev: FxHashMap<char, KeyStroke> = FxHashMap::default();
+    rev.insert(' ', KeyStroke::new(KEY_SPACE, false));
     for code in 1..=60u16 {
         if let Some((lo, hi)) = map_key(code, layout) {
             rev.entry(lo).or_insert(KeyStroke::new(code, false));
