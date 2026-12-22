@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 
 use crate::context_lm::ContextGRULM;
+use crate::keyboard_align::key_distance;
 use crate::keycodes::{render_keystrokes, KeyStroke, Layout};
 use crate::neural_lm::NeuralCharLM;
 use crate::typo_model::{
@@ -271,7 +272,12 @@ impl LanguageDetector {
             return None;
         }
 
-        if delta >= min_delta && (tgt_z >= 1.8 || (tgt_lm >= -3.6 && delta >= 3.0)) {
+        // 3-char layout switches need stronger Zipf evidence so rare/nonsense 3-letter words
+        // (e.g. Hebrew typo "אםז" -> Latin "toz" z=1.6) never falsely flip layouts.
+        let min_tgt_z = if char_len <= 3 { 3.0 } else { 1.8 };
+        let lm_only_ok = char_len >= 4 && tgt_lm >= -3.6 && delta >= 3.0;
+
+        if delta >= min_delta && (tgt_z >= min_tgt_z || lm_only_ok) {
             return Some(SwitchDecision {
                 from_layout: current_layout,
                 to_layout: target_layout,
@@ -367,7 +373,22 @@ impl LanguageDetector {
         if self.ignore_words.contains(&lower) || !is_valid_script(&lower, layout) {
             return None;
         }
-        if lower.contains('\'') || lower.contains('"') {
+        if lower.contains('"') {
+            return None;
+        }
+        if lower.contains('\'') {
+            if layout == Layout::Us {
+                if let Some(fixed_contraction) = self.fix_en_contraction(&lower) {
+                    let fixed = format!("{lead}{}{trail}", preserve_case(core, &fixed_contraction));
+                    return Some(TypoDecision {
+                        layout,
+                        from_text: raw,
+                        to_text: fixed,
+                        kind: "contraction".to_string(),
+                        reason: format!("typo:contraction({lower}->{fixed_contraction})"),
+                    });
+                }
+            }
             return None;
         }
         let clen = lower.chars().count();
@@ -420,6 +441,30 @@ impl LanguageDetector {
                 }
             }
             return None;
+        }
+
+        // Fast leading-graze check: e.g. 'dstill' -> 'still', 'fdeels' -> 'feels'
+        // (extra adjacent key accidentally grazed before a common word)
+        if cur_z == 0.0 && clen >= 5 {
+            let chars: Vec<char> = lower.chars().collect();
+            if key_distance(chars[0], chars[1], layout) <= 1.45 {
+                let tail: String = chars[1..].iter().collect();
+                let tail_z = wf.zipf(&tail);
+                if tail_z >= 4.5 && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, true) {
+                    let cur_lm = lm.mean_log_prob(&lower);
+                    let tail_lm = lm.mean_log_prob(&tail);
+                    if tail_lm - cur_lm >= 0.45 {
+                        let fixed = format!("{lead}{}{trail}", preserve_case(core, &tail));
+                        return Some(TypoDecision {
+                            layout,
+                            from_text: raw,
+                            to_text: fixed,
+                            kind: "insert".to_string(),
+                            reason: format!("typo:lead-graze(z:0.0->{tail_z:.1}, Δlm:{:+.2})", tail_lm - cur_lm),
+                        });
+                    }
+                }
+            }
         }
 
         let pred = engine.predict(&lower, cur_z, lm, 16)?;
@@ -513,6 +558,51 @@ impl LanguageDetector {
             }
         }
 
+        None
+    }
+
+    /// Fix common OOV English contraction typos like `sdon't` -> `don't`, `don'ts` -> `don't`, `dno't` -> `don't`.
+    fn fix_en_contraction(&self, lower: &str) -> Option<String> {
+        const CONTRACTIONS: &[&str] = &[
+            "don't", "can't", "won't", "isn't", "aren't", "wasn't", "weren't", "didn't",
+            "doesn't", "haven't", "hasn't", "hadn't", "shouldn't", "couldn't", "wouldn't",
+            "you're", "we're", "they're", "it's", "that's", "what's", "there's", "here's",
+            "who's", "let's", "i'm", "i've", "i'll", "i'd", "you've", "you'll", "you'd",
+            "we've", "we'll", "we'd", "they've", "they'll", "they'd", "he's", "she's",
+        ];
+        if CONTRACTIONS.contains(&lower) {
+            return None;
+        }
+        let chars: Vec<char> = lower.chars().collect();
+        if chars.len() < 4 || chars.len() > 12 {
+            return None;
+        }
+        // 1) Leading adjacent graze: e.g. `sdon't` -> `don't`
+        if key_distance(chars[0], chars[1], Layout::Us) <= 1.45 {
+            let tail: String = chars[1..].iter().collect();
+            if CONTRACTIONS.contains(&tail.as_str()) {
+                return Some(tail);
+            }
+        }
+        // 2) Trailing adjacent graze: e.g. `don'tr` -> `don't`
+        let n = chars.len();
+        if key_distance(chars[n - 1], chars[n - 2], Layout::Us) <= 1.45 {
+            let head: String = chars[..n - 1].iter().collect();
+            if CONTRACTIONS.contains(&head.as_str()) {
+                return Some(head);
+            }
+        }
+        // 3) Adjacent swap: e.g. `dno't` -> `don't`, `cna't` -> `can't`
+        for i in 0..n - 1 {
+            if chars[i] != chars[i + 1] {
+                let mut c = chars.clone();
+                c.swap(i, i + 1);
+                let cand: String = c.into_iter().collect();
+                if CONTRACTIONS.contains(&cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+        }
         None
     }
 

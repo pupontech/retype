@@ -99,13 +99,23 @@ fn detector_handles_layout_switches_typos_and_code() {
     let td_teh = det.suggest_minor_typo(&ks_teh, Layout::Us, &[]).unwrap();
     assert_eq!(td_teh.to_text, "the");
 
-    // Zero false positives on code & URLs
+    // Zero false positives on code, URLs, and 3-char rare Hebrew typos (e.g. "אםז" != "toz")
     for safe in ["user_id", "camelCase", "https://example.com", "hello"] {
         if let Some(k) = string_to_keystrokes(safe, Layout::Us) {
             assert!(det.detect(&k, Layout::Us, &layouts).is_none(), "false switch on {safe}");
             assert!(det.suggest_minor_typo(&k, Layout::Us, &[]).is_none(), "false typo on {safe}");
         }
     }
+    let ks_toz = string_to_keystrokes("אםז", Layout::Il).unwrap();
+    assert!(det.detect(&ks_toz, Layout::Il, &layouts).is_none(), "false 3-char switch on אםז -> toz");
+
+    // Contraction leading-graze & leading-graze on common words
+    let ks_sdont = string_to_keystrokes("sdon't", Layout::Us).unwrap();
+    assert_eq!(det.suggest_minor_typo(&ks_sdont, Layout::Us, &[]).unwrap().to_text, "don't");
+    let ks_dstill = string_to_keystrokes("dstill", Layout::Us).unwrap();
+    assert_eq!(det.suggest_minor_typo(&ks_dstill, Layout::Us, &[]).unwrap().to_text, "still");
+    let ks_fdeels = string_to_keystrokes("fdeels", Layout::Us).unwrap();
+    assert_eq!(det.suggest_minor_typo(&ks_fdeels, Layout::Us, &[]).unwrap().to_text, "feels");
 }
 
 #[test]

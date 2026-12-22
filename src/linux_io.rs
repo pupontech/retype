@@ -428,8 +428,46 @@ impl GnomeLayoutTracker {
 }
 
 pub fn send_desktop_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .args(["-a", "retype", "-t", "3500", title, body])
-        .spawn();
+    let title_s = title.to_string();
+    let body_s = body.to_string();
+    thread::spawn(move || {
+        // Use critical urgency + transient hint so GNOME always shows the toast
+        // even under Do Not Disturb, then auto-close after 2.2s so it never lingers.
+        if let Ok(out) = Command::new("notify-send")
+            .args([
+                "-a",
+                "retype",
+                "-u",
+                "critical",
+                "-h",
+                "boolean:transient:true",
+                "-t",
+                "2200",
+                "-p",
+                &title_s,
+                &body_s,
+            ])
+            .output()
+        {
+            if let Ok(id_num) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                if id_num > 0 {
+                    thread::sleep(Duration::from_millis(2200));
+                    let _ = Command::new("gdbus")
+                        .args([
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.freedesktop.Notifications",
+                            "--object-path",
+                            "/org/freedesktop/Notifications",
+                            "--method",
+                            "org.freedesktop.Notifications.CloseNotification",
+                            &id_num.to_string(),
+                        ])
+                        .output();
+                }
+            }
+        }
+    });
     let _ = CString::new(title);
 }
