@@ -290,17 +290,38 @@ pub fn render_icon_rgba(active: bool, size: usize) -> Vec<u8> {
     buf
 }
 
-/// Shift an RGBA icon horizontally by `dx` pixels (for snappy taskbar shake feedback).
-pub fn shift_rgba_x(rgba: &[u8], size: usize, dx: isize) -> Vec<u8> {
+/// Shift an RGBA icon by `(dx, dy)` pixels and optionally tint it (for unmistakable taskbar shake feedback).
+pub fn shift_and_tint_rgba(
+    rgba: &[u8],
+    size: usize,
+    dx: isize,
+    dy: isize,
+    tint: Option<(u8, u8, u8)>,
+) -> Vec<u8> {
     let mut out = vec![0u8; size * size * 4];
     let sz = size as isize;
     for y in 0..sz {
+        let sy = y - dy;
+        if sy < 0 || sy >= sz {
+            continue;
+        }
         for x in 0..sz {
             let sx = x - dx;
             if sx >= 0 && sx < sz {
-                let src_idx = ((y * sz + sx) * 4) as usize;
+                let src_idx = ((sy * sz + sx) * 4) as usize;
                 let dst_idx = ((y * sz + x) * 4) as usize;
-                out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+                let a = rgba[src_idx + 3];
+                if a == 0 {
+                    continue;
+                }
+                if let Some((tr, tg, tb)) = tint {
+                    out[dst_idx] = tr;
+                    out[dst_idx + 1] = tg;
+                    out[dst_idx + 2] = tb;
+                    out[dst_idx + 3] = a;
+                } else {
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+                }
             }
         }
     }
@@ -537,6 +558,7 @@ impl TrayBackend for NoopTray {
 mod linux_tray {
     use super::*;
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const LINUX_ICON_SIZES: [usize; 4] = [16, 24, 32, 48];
 
@@ -670,6 +692,7 @@ mod linux_tray {
         icons_active: Vec<(usize, Vec<u8>)>,
         icons_paused: Vec<(usize, Vec<u8>)>,
         ksni_handle: Option<ksni::blocking::Handle<KsniRetypeTray>>,
+        shaking: Arc<AtomicBool>,
     }
 
     impl LinuxTray {
@@ -689,6 +712,7 @@ mod linux_tray {
                 icons_active,
                 icons_paused,
                 ksni_handle: None,
+                shaking: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -739,8 +763,15 @@ mod linux_tray {
             let shake_left: Vec<ksni::Icon> = LINUX_ICON_SIZES
                 .iter()
                 .map(|&sz| {
-                    let dx = -((sz as isize) / 8).max(2);
-                    let shifted = shift_rgba_x(&render_icon_rgba(true, sz), sz, dx);
+                    let dx = -((sz as isize) / 5).max(3);
+                    let dy = -((sz as isize) / 10).max(1);
+                    let shifted = shift_and_tint_rgba(
+                        &render_icon_rgba(true, sz),
+                        sz,
+                        dx,
+                        dy,
+                        Some((255, 195, 45)),
+                    );
                     ksni::Icon {
                         width: sz as i32,
                         height: sz as i32,
@@ -751,8 +782,15 @@ mod linux_tray {
             let shake_right: Vec<ksni::Icon> = LINUX_ICON_SIZES
                 .iter()
                 .map(|&sz| {
-                    let dx = ((sz as isize) / 8).max(2);
-                    let shifted = shift_rgba_x(&render_icon_rgba(true, sz), sz, dx);
+                    let dx = ((sz as isize) / 5).max(3);
+                    let dy = ((sz as isize) / 10).max(1);
+                    let shifted = shift_and_tint_rgba(
+                        &render_icon_rgba(true, sz),
+                        sz,
+                        dx,
+                        dy,
+                        Some((85, 225, 255)),
+                    );
                     ksni::Icon {
                         width: sz as i32,
                         height: sz as i32,
@@ -823,14 +861,19 @@ mod linux_tray {
 
         fn shake(&mut self) {
             if let Some(ref h) = self.ksni_handle {
+                if self.shaking.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 let handle = h.clone();
+                let flag = Arc::clone(&self.shaking);
                 std::thread::spawn(move || {
-                    for frame in [1u8, 2, 1, 2, 1, 0] {
+                    for frame in [1u8, 2, 1, 2, 1, 2, 0] {
                         handle.update(move |t| t.shake_frame = frame);
                         if frame != 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(55));
+                            std::thread::sleep(std::time::Duration::from_millis(90));
                         }
                     }
+                    flag.store(false, Ordering::SeqCst);
                 });
             }
         }
@@ -1894,14 +1937,19 @@ mod win_tray {
 
         fn shake(&mut self) {
             if let Some(ref h) = self.ksni_handle {
+                if self.shaking.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 let handle = h.clone();
+                let flag = Arc::clone(&self.shaking);
                 std::thread::spawn(move || {
-                    for frame in [1u8, 2, 1, 2, 1, 0] {
+                    for frame in [1u8, 2, 1, 2, 1, 2, 0] {
                         handle.update(move |t| t.shake_frame = frame);
                         if frame != 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(55));
+                            std::thread::sleep(std::time::Duration::from_millis(90));
                         }
                     }
+                    flag.store(false, Ordering::SeqCst);
                 });
             }
         }
