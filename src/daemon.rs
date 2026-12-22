@@ -45,6 +45,23 @@ trait PlatformBackend {
     fn keyboard_names(&self) -> Vec<String>;
 }
 
+#[cfg(unix)]
+static GLOBAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_unix_signal(_sig: libc::c_int) {
+    GLOBAL_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    GLOBAL_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGINT, handle_unix_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_unix_signal as *const () as libc::sighandler_t);
+    }
+}
+
 pub struct RetypeDaemon {
     pub config: Config,
     pub detector: LanguageDetector,
@@ -491,7 +508,8 @@ impl RetypeDaemon {
             backend.keyboard_names()
         );
 
-        while self.running.load(Ordering::SeqCst) {
+        install_signal_handlers();
+        while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
             let (events, ipc_ready) = monitor.poll_events(Some(listener.as_raw_fd()), 100);
             for ev in events {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
@@ -519,13 +537,10 @@ impl RetypeDaemon {
         }
         impl PlatformBackend for MacBackend {
             fn current_layout(&mut self) -> Layout {
-                self.layout_mgr
-                    .get_current_layout()
-                    .and_then(|s| Layout::from_code(&s))
-                    .unwrap_or(Layout::Us)
+                self.layout_mgr.get_current_layout().unwrap_or(Layout::Us)
             }
-            fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
-                self.layout_mgr.switch_to(target.as_str(), 12)
+            fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool {
+                self.layout_mgr.switch_to(target, None, timeout_ms, 12.0)
             }
             fn forward_raw(&mut self, _code: u16, _value: i32) {
                 // Passive CGEventTap forwards natively unless grabbed
@@ -534,8 +549,7 @@ impl RetypeDaemon {
                 self.vkbd.send_backspaces(count);
             }
             fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
-                let pairs: Vec<(u16, bool)> = keys.iter().map(|k| (k.code, k.shift)).collect();
-                self.vkbd.send_keystrokes(&pairs);
+                self.vkbd.replay_keystrokes(keys);
             }
             fn notify(&self, _title: &str, message: &str) {
                 eprintln!("[NOTIFY] {message}");
@@ -546,16 +560,16 @@ impl RetypeDaemon {
         }
 
         let mut monitor = MacInputMonitor::new();
-        monitor.scan(true);
         let listener = bind_ipc_listener()?;
         let mut backend = MacBackend {
             vkbd: MacVirtualKeyboard::new(self.config.key_delay_ms),
             layout_mgr: MacLayoutManager::new(),
         };
         self.start_update_checker();
+        install_signal_handlers();
 
         eprintln!("[INFO] retype (Rust v{VERSION}) started on macOS");
-        while self.running.load(Ordering::SeqCst) {
+        while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
             let events = monitor.poll(Duration::from_millis(50));
             for ev in events {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
@@ -580,13 +594,10 @@ impl RetypeDaemon {
         }
         impl PlatformBackend for WinBackend {
             fn current_layout(&mut self) -> Layout {
-                self.layout_mgr
-                    .get_current_layout()
-                    .and_then(|s| Layout::from_code(&s))
-                    .unwrap_or(Layout::Us)
+                self.layout_mgr.get_current_layout().unwrap_or(Layout::Us)
             }
-            fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
-                self.layout_mgr.switch_to(target.as_str(), 12)
+            fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool {
+                self.layout_mgr.switch_to(target, None, timeout_ms, 12.0)
             }
             fn forward_raw(&mut self, _code: u16, _value: i32) {
                 // WH_KEYBOARD_LL forwards natively
@@ -595,8 +606,7 @@ impl RetypeDaemon {
                 self.vkbd.send_backspaces(count);
             }
             fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
-                let pairs: Vec<(u16, bool)> = keys.iter().map(|k| (k.code, k.shift)).collect();
-                self.vkbd.send_keystrokes(&pairs);
+                self.vkbd.replay_keystrokes(keys);
             }
             fn notify(&self, _title: &str, message: &str) {
                 eprintln!("[NOTIFY] {message}");
@@ -606,9 +616,8 @@ impl RetypeDaemon {
             }
         }
 
-        let _lock = WindowsSingleInstanceLock::acquire();
+        let _lock = WindowsSingleInstanceLock::acquire(None);
         let mut monitor = WindowsInputMonitor::new();
-        monitor.scan(true);
         let mut backend = WinBackend {
             vkbd: WindowsVirtualKeyboard::new(self.config.key_delay_ms),
             layout_mgr: WindowsLayoutManager::new(),

@@ -1639,7 +1639,7 @@ mod win_tray {
             let (lock, cv) = &*ready;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (guard, _) = cv
-                .wait_timeout_while(guard, Duration::from_secs(2), |&(done, _)| !done)
+                .wait_timeout_while(guard, Duration::from_secs(2), |st| !st.0)
                 .unwrap_or_else(|e| e.into_inner());
             guard.1
         }

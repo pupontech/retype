@@ -1,5 +1,6 @@
 //! Native Linux evdev + uinput pass-through I/O and GNOME layout tracker (zero C bindings).
 
+use rustc_hash::FxHashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,6 +17,7 @@ use crate::keycodes::{
 };
 
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+const EVIOCGKEY_96: libc::c_ulong = 0x8060_4518;
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
@@ -57,6 +59,7 @@ pub struct RawKeyEvent {
 pub struct VirtualKeyboard {
     file: File,
     pub key_delay: Duration,
+    held_keys: FxHashSet<u16>,
 }
 
 impl VirtualKeyboard {
@@ -107,6 +110,7 @@ impl VirtualKeyboard {
         Ok(Self {
             file,
             key_delay: Duration::from_secs_f64((key_delay_ms / 1000.0).max(0.001)),
+            held_keys: FxHashSet::default(),
         })
     }
 
@@ -128,8 +132,21 @@ impl VirtualKeyboard {
     }
 
     pub fn forward_raw(&mut self, code: u16, value: i32) {
+        if value == 0 {
+            self.held_keys.remove(&code);
+        } else {
+            self.held_keys.insert(code);
+        }
         self.emit(EV_KEY, code, value);
         self.emit(EV_SYN, SYN_REPORT, 0);
+    }
+
+    pub fn release_all_held(&mut self) {
+        let codes: Vec<u16> = self.held_keys.drain().collect();
+        for code in codes {
+            self.emit(EV_KEY, code, 0);
+            self.emit(EV_SYN, SYN_REPORT, 0);
+        }
     }
 
     pub fn tap(&mut self, code: u16) {
@@ -173,6 +190,7 @@ impl VirtualKeyboard {
 
 impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
+        self.release_all_held();
         unsafe {
             let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY as _);
         }
@@ -205,6 +223,15 @@ fn read_device_name(fd: RawFd) -> String {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).to_string()
+}
+
+fn any_key_held(fd: RawFd) -> bool {
+    let mut bits = [0u8; 96];
+    let n = unsafe { libc::ioctl(fd, EVIOCGKEY_96 as _, bits.as_mut_ptr()) };
+    if n < 0 {
+        return false;
+    }
+    bits.iter().any(|&b| b != 0)
 }
 
 fn device_has_qwerty_keys(fd: RawFd) -> bool {
@@ -264,8 +291,16 @@ impl InputMonitor {
                     }
                     let mut grabbed = false;
                     if grab {
-                        let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
-                        grabbed = rc == 0;
+                        // Never EVIOCGRAB while a physical key (especially Ctrl/Alt/Shift) is held,
+                        // otherwise the OS never sees the physical key-up and the modifier sticks!
+                        let wait_deadline = Instant::now() + Duration::from_millis(1500);
+                        while any_key_held(fd) && Instant::now() < wait_deadline {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        if !any_key_held(fd) {
+                            let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
+                            grabbed = rc == 0;
+                        }
                     }
                     self.devices.push(KeyboardDevice {
                         path,
