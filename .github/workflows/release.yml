@@ -1,4 +1,4 @@
-name: Release Installers
+name: Release
 
 on:
   push:
@@ -7,13 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version string without leading 'v' (defaults to package __version__)"
+        description: "Version override (e.g. 0.3.0)"
         required: false
         default: ""
       publish_release:
-        description: "Publish a GitHub Release (unchecked = dry-run artifact build only)"
+        description: "Publish GitHub Release"
         type: boolean
-        required: false
         default: false
 
 permissions:
@@ -29,182 +28,83 @@ jobs:
       - uses: actions/checkout@v7
       - id: ver
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            RAW="${GITHUB_REF_NAME#v}"
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            RAW="${{ inputs.version }}"
-            RAW="${RAW#v}"
-            TAG="v${RAW}"
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
           else
-            RAW="$(python3 -c 'import retype; print(retype.__version__)')"
-            TAG="v${RAW}"
+            VER=$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)
           fi
-          echo "version=${RAW}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version=${RAW} tag=${TAG}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release && cargo build --release
+      - name: Package Linux tar.gz
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          mkdir -p dist "retype-${VER}-linux-x86_64"
+          cp target/release/retype "retype-${VER}-linux-x86_64/"
+          cp -r models "retype-${VER}-linux-x86_64/"
+          tar -czf "dist/retype-${VER}-linux-x86_64.tar.gz" "retype-${VER}-linux-x86_64"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: retype-linux-x64
+          path: dist/retype-*-linux-x86_64.tar.gz
 
   build-macos:
     needs: resolve-version
-    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.runner }}
-    env:
-      RETYPE_VERSION: ${{ needs.resolve-version.outputs.version }}
-      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
-      - name: Install dependencies and PyInstaller
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Package macOS tar.gz
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -e . "pyinstaller>=6.10"
-      - name: Run unit test suite
-        run: python3 -m unittest discover -s tests -v
-      - name: Import macOS signing certificate (if configured)
-        if: env.MACOS_SIGN_IDENTITY != ''
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          if [[ -z "${MACOS_CERT_P12_BASE64:-}" ]]; then
-            echo "No MACOS_CERT_P12_BASE64 secret configured; skipping certificate import."
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/retype-signing.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/retype-cert.p12"
-          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "retype-build" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "retype-build" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "retype-build" "$KEYCHAIN_PATH"
-      - name: Build macOS DMG (${{ matrix.arch }})
-        run: bash packaging/build_macos_dmg.sh "${{ matrix.arch }}"
+          VER="${{ needs.resolve-version.outputs.version }}"
+          mkdir -p dist "Retype-${VER}-macos-${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/retype" "Retype-${VER}-macos-${{ matrix.arch }}/"
+          cp -r models "Retype-${VER}-macos-${{ matrix.arch }}/"
+          tar -czf "dist/Retype-${VER}-macos-${{ matrix.arch }}.tar.gz" "Retype-${VER}-macos-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v7
         with:
           name: retype-macos-${{ matrix.arch }}
-          path: dist/Retype-*-macos-${{ matrix.arch }}.dmg
-          if-no-files-found: error
+          path: dist/Retype-*-macos-*.tar.gz
 
   build-windows:
     needs: resolve-version
-    timeout-minutes: 20
     runs-on: windows-latest
-    env:
-      RETYPE_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install dependencies and PyInstaller
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release && cargo build --release
+      - name: Package Windows zip
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . "pyinstaller>=6.10"
-      - name: Run unit test suite
-        shell: pwsh
-        run: python -m unittest discover -s tests -v
-      - name: Generate icons and build Windows bundle
-        shell: pwsh
-        run: |
-          $env:RETYPE_ICON_DIR = (Join-Path $PWD "build\icons")
-          python packaging\make_icons.py $env:RETYPE_ICON_DIR
-          pyinstaller --noconfirm --clean packaging\retype.spec
-      - name: Smoke-test Windows bundle
-        timeout-minutes: 5
-        shell: pwsh
-        env:
-          PYTHONUTF8: "1"
-        run: |
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $OutputEncoding = [System.Text.Encoding]::UTF8
-          $exe = "dist\Retype\Retype.exe"
-          if (-not (Test-Path $exe)) { throw "Missing $exe" }
-          $ver = (& $exe --version 2>&1 | Out-String).Trim()
-          Write-Host "Bundled version (exit=$LASTEXITCODE): $ver"
-          if ($LASTEXITCODE -ne 0) { throw "Version smoke test exited with $LASTEXITCODE" }
-          if (-not $ver) { throw "Version smoke test returned empty output" }
-          $out1 = (& $exe test "akuo gkho" 2>&1 | Out-String)
-          Write-Host "Hebrew switch (exit=$LASTEXITCODE):`n$out1"
-          if ($LASTEXITCODE -ne 0) { throw "Hebrew switch smoke test exited with $LASTEXITCODE" }
-          if ($out1 -notmatch "שלום") { throw "Hebrew switch smoke test failed" }
-          $out2 = (& $exe test "יקךךם" 2>&1 | Out-String)
-          Write-Host "English switch (exit=$LASTEXITCODE):`n$out2"
-          if ($LASTEXITCODE -ne 0) { throw "English switch smoke test exited with $LASTEXITCODE" }
-          if ($out2 -notmatch "hello") { throw "English switch smoke test failed" }
-      - name: Ensure Inno Setup is installed
-        shell: pwsh
-        run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not $iscc -and -not (Test-Path $defaultPath)) {
-            choco install innosetup -y --no-progress
-          }
-      - name: Build Windows Inno Setup installer
-        shell: pwsh
-        run: |
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
-          & $iscc "/DMyAppVersion=$env:RETYPE_VERSION" packaging\windows.iss
-          Get-ChildItem dist\Retype-Setup-*.exe
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist, "Retype-$ver-windows-x64" | Out-Null
+          Copy-Item target\release\retype.exe "Retype-$ver-windows-x64\"
+          Copy-Item -Recurse models "Retype-$ver-windows-x64\"
+          Compress-Archive -Path "Retype-$ver-windows-x64" -DestinationPath "dist\Retype-$ver-windows-x64.zip" -Force
       - uses: actions/upload-artifact@v7
         with:
           name: retype-windows-x64
-          path: dist/Retype-Setup-*-windows-x64.exe
-          if-no-files-found: error
-
-  build-linux:
-    needs: resolve-version
-    timeout-minutes: 20
-    runs-on: ubuntu-24.04
-    env:
-      RETYPE_VERSION: ${{ needs.resolve-version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install system packages for GNOME/IBus bindings and deb build
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            python3-venv python3-pip python3-gi gir1.2-ibus-1.0 gir1.2-glib-2.0 \
-            fakeroot dpkg-dev
-      - name: Create build venv (with system-site-packages for PyGObject)
-        run: |
-          python3 -m venv --system-site-packages .build-venv
-          .build-venv/bin/pip install --upgrade pip
-          .build-venv/bin/pip install -e . "pyinstaller>=6.10"
-      - name: Run unit test suite
-        run: .build-venv/bin/python -m unittest discover -s tests -v
-      - name: Build Linux .deb and .tar.gz
-        run: |
-          PYTHON_BIN="$PWD/.build-venv/bin/python" \
-          PYINSTALLER_BIN="$PWD/.build-venv/bin/pyinstaller" \
-          bash packaging/build_linux_deb.sh
-      - name: Verify .deb metadata and contents
-        run: |
-          dpkg-deb --info dist/retype_*_amd64.deb
-          dpkg-deb --contents dist/retype_*_amd64.deb | head -n 40
-      - uses: actions/upload-artifact@v7
-        with:
-          name: retype-linux-x64
-          path: |
-            dist/retype_*_amd64.deb
-            dist/retype-*-linux-x86_64.tar.gz
-          if-no-files-found: error
+          path: dist/Retype-*-windows-x64.zip
 
   publish-release:
     needs: [resolve-version, build-macos, build-windows, build-linux]
@@ -219,36 +119,14 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        run: |
+      - run: |
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
-        run: |
-          cat > /tmp/release-notes.md <<EOF
-          ## Retype v${VERSION}
-
-          100% local automatic Hebrew/English keyboard layout switcher and English typo fixer — keystrokes never leave your computer.
-
-          ### Downloads (no terminal required)
-          - **macOS (Apple Silicon):** \`Retype-${VERSION}-macos-arm64.dmg\` — open and drag **Retype** into **Applications**, then open Retype and enable Accessibility when prompted.
-          - **macOS (Intel):** \`Retype-${VERSION}-macos-x64.dmg\`
-          - **Windows (64-bit):** \`Retype-Setup-${VERSION}-windows-x64.exe\` — double-click to install (no administrator password required).
-          - **Ubuntu / Debian Linux:** \`retype_${VERSION}_amd64.deb\` — double-click to install via Software Center (or \`sudo apt install ./retype_${VERSION}_amd64.deb\`).
-          - **Other Linux distros:** \`retype-${VERSION}-linux-x86_64.tar.gz\`
-
-          ### First-time opening (unsigned early release)
-          This first release is not yet code-signed with paid Apple/Microsoft certificates, so your OS may show a one-time warning on first launch:
-          - **macOS (Gatekeeper):** Drag **Retype** into **Applications** first. Then right-click **Retype** in Applications and choose **Open** → **Open**. On macOS Sequoia (15+) or if macOS still blocks it, open **System Settings → Privacy & Security**, scroll down to Security, and click **Open Anyway**. (Fallback if needed: run \`xattr -cr /Applications/Retype.app\` in Terminal, then open Retype.)
-          - **Windows (SmartScreen):** When Windows shows **"Windows protected your PC"**, click **More info** → **Run anyway**.
-          EOF
-
+      - run: |
           if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* --clobber
-            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --notes-file /tmp/release-notes.md
           else
             gh release create "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* \
-              --title "Retype v${VERSION}" \
-              --notes-file /tmp/release-notes.md
+              --title "Retype v${VERSION} (Rust)" \
+              --generate-notes
           fi

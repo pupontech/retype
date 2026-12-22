@@ -8,5 +8,5 @@ dist/
 build/
 .pytest_cache/
 .DS_Store
-rust/target/
+/target/
 models/wordfreq_*.bin

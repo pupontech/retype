@@ -1,0 +1,861 @@
+[
+  {
+    "word": "חדוא",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "חדוא"
+  },
+  {
+    "word": "שלום",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "שלום"
+  },
+  {
+    "word": "weh",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "weh"
+  },
+  {
+    "word": "ave",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "ave"
+  },
+  {
+    "word": "euk",
+    "layout": "us",
+    "action": "switch",
+    "to_layout": "il",
+    "to_text": "קול"
+  },
+  {
+    "word": "myt",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "my"
+  },
+  {
+    "word": "gua",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "gua"
+  },
+  {
+    "word": "pgnnhho",
+    "layout": "us",
+    "action": "switch",
+    "to_layout": "il",
+    "to_text": "פעמיים"
+  },
+  {
+    "word": "hhtkkv",
+    "layout": "us",
+    "action": "switch",
+    "to_layout": "il",
+    "to_text": "ייאללה"
+  },
+  {
+    "word": "afthuk",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "afthuk"
+  },
+  {
+    "word": "טמקא",
+    "layout": "il",
+    "action": "switch",
+    "to_layout": "us",
+    "to_text": "ynet"
+  },
+  {
+    "word": "אני",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "אני"
+  },
+  {
+    "word": "ראוה",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "ראוה"
+  },
+  {
+    "word": "חלון",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "חלון"
+  },
+  {
+    "word": "אוצה",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "אוצה"
+  },
+  {
+    "word": "הזמן",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "הזמן"
+  },
+  {
+    "word": "tis",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "tis"
+  },
+  {
+    "word": "רוהצ",
+    "layout": "il",
+    "action": "typo",
+    "to_text": "רוצה"
+  },
+  {
+    "word": "si",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "si"
+  },
+  {
+    "word": "this",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "this"
+  },
+  {
+    "word": "session:",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "session:"
+  },
+  {
+    "word": "שלום:",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "שלום:"
+  },
+  {
+    "word": "xpro",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "xpro"
+  },
+  {
+    "word": "good",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "good"
+  },
+  {
+    "word": "egenerate",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "egenerate"
+  },
+  {
+    "word": "any",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "any"
+  },
+  {
+    "word": "hour",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "hour"
+  },
+  {
+    "word": "vwindow",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "vwindow"
+  },
+  {
+    "word": "תכעסבי",
+    "layout": "il",
+    "action": "typo",
+    "to_text": "תכעסי"
+  },
+  {
+    "word": "במאת",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "במאת"
+  },
+  {
+    "word": "verificable",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "verifiable"
+  },
+  {
+    "word": "verifiable",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "verifiable"
+  },
+  {
+    "word": "new",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "new"
+  },
+  {
+    "word": "repots",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "repots"
+  },
+  {
+    "word": "incoing",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "incoming"
+  },
+  {
+    "word": "muc",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "muc"
+  },
+  {
+    "word": "id",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "id"
+  },
+  {
+    "word": "lenght",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "lenght"
+  },
+  {
+    "word": "thiguoght",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "thiguoght"
+  },
+  {
+    "word": "prompt2bnot",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "prompt2bnot"
+  },
+  {
+    "word": "thianks",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "thianks"
+  },
+  {
+    "word": "grocery",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "grocery"
+  },
+  {
+    "word": "shoipping",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "shoipping"
+  },
+  {
+    "word": "secrtion",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "secretion"
+  },
+  {
+    "word": "eheader",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "eheader"
+  },
+  {
+    "word": "quotqa,",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "quotqa,"
+  },
+  {
+    "word": "imporinig",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "imporinig"
+  },
+  {
+    "word": "thb",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "thb"
+  },
+  {
+    "word": "movei",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "movie"
+  },
+  {
+    "word": "movie",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "movie"
+  },
+  {
+    "word": "nelines",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "nelines"
+  },
+  {
+    "word": "ekeep",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "ekeep"
+  },
+  {
+    "word": "bootstrapepd",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "bootstrapped"
+  },
+  {
+    "word": "prioroitized",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "prioritized"
+  },
+  {
+    "word": "stravation",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "starvation"
+  },
+  {
+    "word": "godo",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "good"
+  },
+  {
+    "word": "lot",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "lot"
+  },
+  {
+    "word": "fo",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "fo"
+  },
+  {
+    "word": "sho",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "sho"
+  },
+  {
+    "word": "forme",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "forme"
+  },
+  {
+    "word": "instagram",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "instagram"
+  },
+  {
+    "word": "the",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "the"
+  },
+  {
+    "word": "teeing",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "teeing"
+  },
+  {
+    "word": "to",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "to"
+  },
+  {
+    "word": "used",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "used"
+  },
+  {
+    "word": "אופטעימיזציה",
+    "layout": "il",
+    "action": "typo",
+    "to_text": "אופטימיזציה"
+  },
+  {
+    "word": "תקפידו",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "תקפידו"
+  },
+  {
+    "word": "את",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "את"
+  },
+  {
+    "word": "תקפידו.",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "תקפידו."
+  },
+  {
+    "word": "תקפידי",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "תקפידי"
+  },
+  {
+    "word": "לש",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לש"
+  },
+  {
+    "word": "לסיעה",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לסיעה"
+  },
+  {
+    "word": "בנט",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "בנט"
+  },
+  {
+    "word": "תשגידו",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "תשגידו"
+  },
+  {
+    "word": "מה",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "מה"
+  },
+  {
+    "word": "cases,",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "cases,"
+  },
+  {
+    "word": "w.g.",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "w.g."
+  },
+  {
+    "word": "unque",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "unique"
+  },
+  {
+    "word": "emila",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "emila"
+  },
+  {
+    "word": "emila:",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "emila:"
+  },
+  {
+    "word": "an",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "an"
+  },
+  {
+    "word": "usbortiidnate",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "subordinate"
+  },
+  {
+    "word": "proceeses-",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "processes-"
+  },
+  {
+    "word": "hjudgement",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "hjudgement"
+  },
+  {
+    "word": "willl",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "willl"
+  },
+  {
+    "word": "לא<",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לא<"
+  },
+  {
+    "word": "php<",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "php<"
+  },
+  {
+    "word": "להםיץ",
+    "layout": "il",
+    "action": "typo",
+    "to_text": "להפיץ"
+  },
+  {
+    "word": "לכום",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לכום"
+  },
+  {
+    "word": "לעשות,",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לעשות,"
+  },
+  {
+    "word": "םשוט",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "םשוט"
+  },
+  {
+    "word": "rpev",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "rpev"
+  },
+  {
+    "word": "rhbpuav",
+    "layout": "us",
+    "action": "switch",
+    "to_layout": "il",
+    "to_text": "רינפושה"
+  },
+  {
+    "word": "ptalon",
+    "layout": "us",
+    "action": "space",
+    "to_text": "ptal on"
+  },
+  {
+    "word": "GITHUB_TOIKEN",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "GITHUB_TOIKEN"
+  },
+  {
+    "word": "econtextual",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "econtextual"
+  },
+  {
+    "word": "autnomously",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "autonomously"
+  },
+  {
+    "word": "usure",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "usure"
+  },
+  {
+    "word": "Usure",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "Usure"
+  },
+  {
+    "word": "uinput",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "uinput"
+  },
+  {
+    "word": "theq",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "theq"
+  },
+  {
+    "word": "uota",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "uota"
+  },
+  {
+    "word": "qutoa",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "qutoa"
+  },
+  {
+    "word": "Qutoa",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "Qutoa"
+  },
+  {
+    "word": "sory",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "sory"
+  },
+  {
+    "word": "sems",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "sems"
+  },
+  {
+    "word": "like",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "like"
+  },
+  {
+    "word": "ohsuld",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "should"
+  },
+  {
+    "word": "somethinge",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "something"
+  },
+  {
+    "word": "referh",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "refresh"
+  },
+  {
+    "word": "ולראות",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "ולראות"
+  },
+  {
+    "word": "אומר",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "אומר"
+  },
+  {
+    "word": "winrdow",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "window"
+  },
+  {
+    "word": "filledwith",
+    "layout": "us",
+    "action": "space",
+    "to_text": "filled with"
+  },
+  {
+    "word": "-ערקקמ",
+    "layout": "il",
+    "action": "switch",
+    "to_layout": "us",
+    "to_text": "-green"
+  },
+  {
+    "word": "לזה",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "לזה"
+  },
+  {
+    "word": "truth",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "truth"
+  },
+  {
+    "word": "vrn,",
+    "layout": "us",
+    "action": "switch",
+    "to_layout": "il",
+    "to_text": "הרמת"
+  },
+  {
+    "word": "that",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "that"
+  },
+  {
+    "word": "pagef",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "pagef"
+  },
+  {
+    "word": "wit",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "wit"
+  },
+  {
+    "word": "hteh",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "hteh"
+  },
+  {
+    "word": "dga",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "dga"
+  },
+  {
+    "word": "whajt",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "what"
+  },
+  {
+    "word": "נשמצע",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "נשמצע"
+  },
+  {
+    "word": "yo",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "yo"
+  },
+  {
+    "word": "usee",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "usee"
+  },
+  {
+    "word": "ah",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "ah"
+  },
+  {
+    "word": "col",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "col"
+  },
+  {
+    "word": "thank",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "thank"
+  },
+  {
+    "word": "when",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "when"
+  },
+  {
+    "word": "no",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "no"
+  },
+  {
+    "word": "usbs",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "usbs"
+  },
+  {
+    "word": "what",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "what"
+  },
+  {
+    "word": "he",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "he"
+  },
+  {
+    "word": "gov",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "gov"
+  },
+  {
+    "word": "ver",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "ver"
+  },
+  {
+    "word": "btho",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "both"
+  },
+  {
+    "word": "sceens",
+    "layout": "us",
+    "action": "keep",
+    "to_text": "sceens"
+  },
+  {
+    "word": "האיורניה",
+    "layout": "il",
+    "action": "typo",
+    "to_text": "האירוניה"
+  },
+  {
+    "word": "רולונטיים",
+    "layout": "il",
+    "action": "keep",
+    "to_text": "רולונטיים"
+  },
+  {
+    "word": "supermacist",
+    "layout": "us",
+    "action": "typo",
+    "to_text": "supremacist"
+  }
+]

@@ -1,0 +1,628 @@
+//! Cross-platform Rust daemon loop (Linux evdev/uinput, macOS CGEventTap/TIS, Windows WH_KEYBOARD_LL).
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::{load_ignore_words, models_dir, Config, UsageState, VERSION};
+use crate::detector::LanguageDetector;
+use crate::keycodes::{
+    is_enter_key, is_non_shift_modifier, is_printable_key, is_reset_key, is_shift_key,
+    is_universal_trigger, render_keystrokes, string_to_keystrokes, KeyStroke, Layout,
+    KEY_BACKSPACE, KEY_RIGHTSHIFT,
+};
+use crate::update_check::{
+    fetch_latest_version, format_update_toast, is_newer_version, is_update_check_disabled_by_env,
+    DEFAULT_DOWNLOAD_URL, UPDATE_CHECK_INTERVAL_S, UPDATE_CHECK_STARTUP_DELAY_S,
+};
+
+#[derive(serde::Serialize, Clone)]
+struct RecentSwitch {
+    time: String,
+    from: String,
+    to: String,
+    from_text: String,
+    to_text: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyEvent {
+    code: u16,
+    value: i32,
+}
+
+trait PlatformBackend {
+    fn current_layout(&mut self) -> Layout;
+    fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool;
+    fn forward_raw(&mut self, code: u16, value: i32);
+    fn send_backspaces(&mut self, count: usize);
+    fn send_keystrokes(&mut self, keys: &[KeyStroke]);
+    fn notify(&self, title: &str, message: &str);
+    fn keyboard_names(&self) -> Vec<String>;
+}
+
+pub struct RetypeDaemon {
+    pub config: Config,
+    pub detector: LanguageDetector,
+    pub enabled: bool,
+    pub running: Arc<AtomicBool>,
+    started_at: Instant,
+    enabled_layouts: Vec<Layout>,
+    word_buf: Vec<KeyStroke>,
+    buf_poisoned: bool,
+    mid_switched: bool,
+    idle_corrected: bool,
+    last_key_at: Option<Instant>,
+    prev_words: VecDeque<String>,
+    held_shift: bool,
+    held_non_shift_mod: bool,
+    last_rshift_tap: Option<Instant>,
+    switch_count: u64,
+    recent_switches: VecDeque<RecentSwitch>,
+    usage_state: Arc<Mutex<UsageState>>,
+}
+
+impl RetypeDaemon {
+    pub fn new(config: Config) -> io::Result<Self> {
+        let mdir = models_dir();
+        let ignore = load_ignore_words();
+        let detector = LanguageDetector::load(&mdir, config.min_word_length, ignore)?;
+        let enabled_layouts: Vec<Layout> = config
+            .layouts
+            .iter()
+            .filter_map(|s| Layout::from_code(s))
+            .collect();
+        let enabled = config.enabled;
+        let usage_state = Arc::new(Mutex::new(UsageState::load(None)));
+        Ok(Self {
+            config,
+            detector,
+            enabled,
+            running: Arc::new(AtomicBool::new(true)),
+            started_at: Instant::now(),
+            enabled_layouts,
+            word_buf: Vec::with_capacity(32),
+            buf_poisoned: false,
+            mid_switched: false,
+            idle_corrected: false,
+            last_key_at: None,
+            prev_words: VecDeque::with_capacity(8),
+            held_shift: false,
+            held_non_shift_mod: false,
+            last_rshift_tap: None,
+            switch_count: 0,
+            recent_switches: VecDeque::with_capacity(16),
+            usage_state,
+        })
+    }
+
+    fn clear_word(&mut self) {
+        self.word_buf.clear();
+        self.buf_poisoned = false;
+        self.mid_switched = false;
+        self.idle_corrected = false;
+        self.last_key_at = None;
+    }
+
+    fn record_switch(&mut self, from: Layout, to: Layout, from_text: &str, to_text: &str, reason: &str) {
+        self.switch_count += 1;
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86400)
+            .unwrap_or(0);
+        let ts = format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
+        if self.recent_switches.len() >= 15 {
+            self.recent_switches.pop_back();
+        }
+        self.recent_switches.push_front(RecentSwitch {
+            time: ts,
+            from: from.as_str().to_string(),
+            to: to.as_str().to_string(),
+            from_text: from_text.to_string(),
+            to_text: to_text.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn push_prev_word(&mut self, w: String) {
+        if w.is_empty() {
+            return;
+        }
+        if self.prev_words.len() >= 6 {
+            self.prev_words.pop_front();
+        }
+        self.prev_words.push_back(w);
+    }
+
+    fn start_update_checker(&self) {
+        if !self.config.check_updates || is_update_check_disabled_by_env() {
+            return;
+        }
+        let running = Arc::clone(&self.running);
+        let state = Arc::clone(&self.usage_state);
+        thread::spawn(move || {
+            let mut waited = 0.0;
+            while waited < UPDATE_CHECK_STARTUP_DELAY_S {
+                if !running.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+                waited += 1.0;
+            }
+            while running.load(Ordering::SeqCst) {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let should_check = {
+                    let st = state.lock().unwrap();
+                    now - st.last_update_check_ts >= UPDATE_CHECK_INTERVAL_S
+                };
+                if should_check {
+                    let res = fetch_latest_version(None, 5.0, None);
+                    let mut st = state.lock().unwrap();
+                    st.last_update_check_ts = now;
+                    if res.ok {
+                        st.latest_known_version = res.latest_version.clone();
+                        st.latest_download_url = res.download_url.clone();
+                        if res.update_available && st.last_notified_version != res.latest_version {
+                            st.last_notified_version = res.latest_version.clone();
+                            let msg = format_update_toast(&res.latest_version, Some(VERSION), None, None);
+                            eprintln!("[INFO] {msg}");
+                            #[cfg(target_os = "linux")]
+                            crate::linux_io::send_desktop_notification("retype", &msg);
+                        }
+                    }
+                    let _ = st.save(None);
+                }
+                for _ in 0..3600 {
+                    if !running.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+    }
+
+    fn handle_event<B: PlatformBackend>(&mut self, ev: KeyEvent, backend: &mut B) {
+        let code = ev.code;
+        let val = ev.value;
+
+        if is_shift_key(code) {
+            self.held_shift = val != 0;
+            if code == KEY_RIGHTSHIFT && val == 1 && self.config.toggle_hotkey == "double_rshift" {
+                let now = Instant::now();
+                if let Some(prev) = self.last_rshift_tap {
+                    if now.duration_since(prev) <= Duration::from_millis(380) {
+                        self.last_rshift_tap = None;
+                        self.enabled = !self.enabled;
+                        self.clear_word();
+                        backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
+                    } else {
+                        self.last_rshift_tap = Some(now);
+                    }
+                } else {
+                    self.last_rshift_tap = Some(now);
+                }
+            }
+            backend.forward_raw(code, val);
+            return;
+        }
+        if is_non_shift_modifier(code) {
+            self.held_non_shift_mod = val != 0;
+            self.clear_word();
+            backend.forward_raw(code, val);
+            return;
+        }
+
+        if val != 1 || !self.enabled || self.held_non_shift_mod {
+            backend.forward_raw(code, val);
+            return;
+        }
+
+        if code == KEY_BACKSPACE {
+            if self.word_buf.pop().is_none() {
+                self.buf_poisoned = true;
+            }
+            backend.forward_raw(code, val);
+            return;
+        }
+
+        if is_universal_trigger(code, self.held_shift) || is_enter_key(code) {
+            let trigger_ks = KeyStroke::new(code, self.held_shift);
+            if !self.buf_poisoned && !self.word_buf.is_empty() {
+                let cur_layout = backend.current_layout();
+                if let Some(dec) =
+                    self.detector
+                        .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
+                {
+                    let keys = self.word_buf.clone();
+                    thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                    backend.send_backspaces(keys.len());
+                    backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
+                    backend.send_keystrokes(&keys);
+                    backend.forward_raw(trigger_ks.code, 1);
+                    self.record_switch(
+                        dec.from_layout,
+                        dec.to_layout,
+                        &dec.from_text,
+                        &dec.to_text,
+                        &dec.reason,
+                    );
+                    eprintln!(
+                        "[INFO] Auto-switch [{} -> {}] ({}): {:?} -> {:?}",
+                        dec.from_layout.as_str(),
+                        dec.to_layout.as_str(),
+                        dec.reason,
+                        dec.from_text,
+                        dec.to_text
+                    );
+                    self.push_prev_word(dec.to_text);
+                    self.clear_word();
+                    return;
+                }
+
+                if self.config.minor_typo_correction {
+                    let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
+                    let typo = self
+                        .detector
+                        .suggest_minor_typo(&self.word_buf, cur_layout, &prev_vec)
+                        .or_else(|| self.detector.suggest_missing_space_typo(&self.word_buf, cur_layout));
+                    if let Some(td) = typo {
+                        if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
+                            let old_len = self.word_buf.len();
+                            thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                            backend.send_backspaces(old_len);
+                            backend.send_keystrokes(&new_keys);
+                            backend.forward_raw(trigger_ks.code, 1);
+                            self.record_switch(
+                                cur_layout,
+                                cur_layout,
+                                &td.from_text,
+                                &td.to_text,
+                                &td.reason,
+                            );
+                            eprintln!(
+                                "[INFO] Minor typo fix [{}] ({}): {:?} -> {:?}",
+                                cur_layout.as_str(),
+                                td.reason,
+                                td.from_text,
+                                td.to_text
+                            );
+                            self.push_prev_word(td.to_text);
+                            self.clear_word();
+                            return;
+                        }
+                    }
+                }
+
+                let rendered = render_keystrokes(&self.word_buf, cur_layout);
+                self.push_prev_word(rendered);
+            }
+            self.clear_word();
+            backend.forward_raw(code, val);
+            return;
+        }
+
+        if is_reset_key(code) {
+            self.clear_word();
+            self.prev_words.clear();
+            backend.forward_raw(code, val);
+            return;
+        }
+
+        if is_printable_key(code) {
+            backend.forward_raw(code, val);
+            if !self.buf_poisoned {
+                self.word_buf.push(KeyStroke::new(code, self.held_shift));
+                self.last_key_at = Some(Instant::now());
+                self.idle_corrected = false;
+
+                if self.config.mid_word_switch && !self.mid_switched && self.word_buf.len() >= 4 {
+                    let cur_layout = backend.current_layout();
+                    if let Some(dec) = self.detector.detect_mid_word(
+                        &self.word_buf,
+                        cur_layout,
+                        &self.enabled_layouts,
+                    ) {
+                        let keys = self.word_buf.clone();
+                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                        backend.send_backspaces(keys.len());
+                        backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
+                        backend.send_keystrokes(&keys);
+                        self.mid_switched = true;
+                        self.record_switch(
+                            dec.from_layout,
+                            dec.to_layout,
+                            &dec.from_text,
+                            &dec.to_text,
+                            &dec.reason,
+                        );
+                        eprintln!(
+                            "[INFO] Mid-word switch [{} -> {}] ({}): {:?} -> {:?}",
+                            dec.from_layout.as_str(),
+                            dec.to_layout.as_str(),
+                            dec.reason,
+                            dec.from_text,
+                            dec.to_text
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        backend.forward_raw(code, val);
+    }
+
+    fn build_status_json(&self, current_layout: Layout, keyboards: &[String]) -> serde_json::Value {
+        let st = self.usage_state.lock().unwrap();
+        let latest = st.latest_known_version.clone();
+        let url = if st.latest_download_url.is_empty() {
+            DEFAULT_DOWNLOAD_URL.to_string()
+        } else {
+            st.latest_download_url.clone()
+        };
+        let upd_avail = !latest.is_empty() && is_newer_version(&latest, Some(VERSION));
+        serde_json::json!({
+            "version": VERSION,
+            "running": self.running.load(Ordering::SeqCst),
+            "enabled": self.enabled,
+            "minor_typo_correction": self.config.minor_typo_correction,
+            "toggle_hotkey": self.config.toggle_hotkey,
+            "check_updates": self.config.check_updates,
+            "update_available": upd_avail,
+            "latest_version": latest,
+            "latest_download_url": url,
+            "pid": std::process::id(),
+            "uptime_s": self.started_at.elapsed().as_secs(),
+            "current_layout": current_layout.as_str(),
+            "gnome_sources": self.config.layouts,
+            "switch_method": "native",
+            "mode": "passthrough-rust",
+            "model": self.detector.model_info(),
+            "keyboards": keyboards,
+            "switch_count": self.switch_count,
+            "recent_switches": self.recent_switches,
+        })
+    }
+
+    #[cfg(unix)]
+    fn handle_ipc(&mut self, listener: &std::os::unix::net::UnixListener, current_layout: Layout, keyboards: &[String]) {
+        use std::io::{Read, Write};
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut raw = String::new();
+        let _ = conn.read_to_string(&mut raw);
+        let trimmed = raw.trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("status");
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd {
+            "toggle" => self.enabled = !self.enabled,
+            "pause" => self.enabled = false,
+            "resume" => self.enabled = true,
+            "typos" => {
+                if matches!(arg, "on" | "1" | "true") {
+                    self.config.minor_typo_correction = true;
+                } else if matches!(arg, "off" | "0" | "false") {
+                    self.config.minor_typo_correction = false;
+                }
+            }
+            "updates" => {
+                if matches!(arg, "on" | "1" | "true") {
+                    self.config.check_updates = true;
+                } else if matches!(arg, "off" | "0" | "false") {
+                    self.config.check_updates = false;
+                }
+            }
+            "quit" => self.running.store(false, Ordering::SeqCst),
+            _ => {}
+        }
+
+        let resp = self.build_status_json(current_layout, keyboards);
+        let _ = conn.write_all(format!("{resp}\n").as_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn run(&mut self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use crate::config::control_socket_path;
+        use crate::ipc::bind_ipc_listener;
+        use crate::linux_io::{send_desktop_notification, GnomeLayoutTracker, InputMonitor, VirtualKeyboard};
+
+        struct LinuxBackend {
+            vkbd: VirtualKeyboard,
+            layout_mgr: GnomeLayoutTracker,
+            kb_names: Vec<String>,
+        }
+        impl PlatformBackend for LinuxBackend {
+            fn current_layout(&mut self) -> Layout {
+                self.layout_mgr.current()
+            }
+            fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool {
+                self.layout_mgr.switch_to(target, &mut self.vkbd, timeout_ms)
+            }
+            fn forward_raw(&mut self, code: u16, value: i32) {
+                self.vkbd.forward_raw(code, value);
+            }
+            fn send_backspaces(&mut self, count: usize) {
+                self.vkbd.send_backspaces(count);
+            }
+            fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
+                self.vkbd.send_keystrokes(keys);
+            }
+            fn notify(&self, title: &str, message: &str) {
+                send_desktop_notification(title, message);
+            }
+            fn keyboard_names(&self) -> Vec<String> {
+                self.kb_names.clone()
+            }
+        }
+
+        let vkbd = VirtualKeyboard::new(self.config.key_delay_ms)?;
+        let mut monitor = InputMonitor::new();
+        monitor.scan(true);
+        if monitor.devices.is_empty() && !monitor.permission_errors.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Input permission denied: {}", monitor.permission_errors.join("; ")),
+            ));
+        }
+
+        let listener = bind_ipc_listener()?;
+        let layout_mgr = GnomeLayoutTracker::new();
+        let kb_names: Vec<String> = monitor.devices.iter().map(|d| d.name.clone()).collect();
+        let mut backend = LinuxBackend { vkbd, layout_mgr, kb_names };
+        self.start_update_checker();
+
+        eprintln!(
+            "[INFO] retype (Rust v{VERSION}) started | layout={} | model={} | keyboards={:?}",
+            backend.current_layout().as_str(),
+            self.detector.model_info(),
+            backend.keyboard_names()
+        );
+
+        while self.running.load(Ordering::SeqCst) {
+            let (events, ipc_ready) = monitor.poll_events(Some(listener.as_raw_fd()), 100);
+            for ev in events {
+                self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+            }
+            if ipc_ready {
+                let lay = backend.current_layout();
+                let kbs = backend.keyboard_names();
+                self.handle_ipc(&listener, lay, &kbs);
+            }
+        }
+
+        let _ = std::fs::remove_file(control_socket_path());
+        eprintln!("[INFO] retype stopped.");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn run(&mut self) -> io::Result<()> {
+        use crate::ipc::bind_ipc_listener;
+        use crate::platform_mac::{MacInputMonitor, MacLayoutManager, MacVirtualKeyboard};
+
+        struct MacBackend {
+            vkbd: MacVirtualKeyboard,
+            layout_mgr: MacLayoutManager,
+        }
+        impl PlatformBackend for MacBackend {
+            fn current_layout(&mut self) -> Layout {
+                self.layout_mgr
+                    .get_current_layout()
+                    .and_then(|s| Layout::from_code(&s))
+                    .unwrap_or(Layout::Us)
+            }
+            fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
+                self.layout_mgr.switch_to(target.as_str(), 12)
+            }
+            fn forward_raw(&mut self, _code: u16, _value: i32) {
+                // Passive CGEventTap forwards natively unless grabbed
+            }
+            fn send_backspaces(&mut self, count: usize) {
+                self.vkbd.send_backspaces(count);
+            }
+            fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
+                let pairs: Vec<(u16, bool)> = keys.iter().map(|k| (k.code, k.shift)).collect();
+                self.vkbd.send_keystrokes(&pairs);
+            }
+            fn notify(&self, _title: &str, message: &str) {
+                eprintln!("[NOTIFY] {message}");
+            }
+            fn keyboard_names(&self) -> Vec<String> {
+                vec!["macOS CGEventTap".to_string()]
+            }
+        }
+
+        let mut monitor = MacInputMonitor::new();
+        monitor.scan(true);
+        let listener = bind_ipc_listener()?;
+        let mut backend = MacBackend {
+            vkbd: MacVirtualKeyboard::new(self.config.key_delay_ms),
+            layout_mgr: MacLayoutManager::new(),
+        };
+        self.start_update_checker();
+
+        eprintln!("[INFO] retype (Rust v{VERSION}) started on macOS");
+        while self.running.load(Ordering::SeqCst) {
+            let events = monitor.poll(Duration::from_millis(50));
+            for ev in events {
+                self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+            }
+            let lay = backend.current_layout();
+            let kbs = backend.keyboard_names();
+            self.handle_ipc(&listener, lay, &kbs);
+        }
+        monitor.close();
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn run(&mut self) -> io::Result<()> {
+        use crate::platform_win::{
+            WindowsInputMonitor, WindowsLayoutManager, WindowsSingleInstanceLock, WindowsVirtualKeyboard,
+        };
+
+        struct WinBackend {
+            vkbd: WindowsVirtualKeyboard,
+            layout_mgr: WindowsLayoutManager,
+        }
+        impl PlatformBackend for WinBackend {
+            fn current_layout(&mut self) -> Layout {
+                self.layout_mgr
+                    .get_current_layout()
+                    .and_then(|s| Layout::from_code(&s))
+                    .unwrap_or(Layout::Us)
+            }
+            fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
+                self.layout_mgr.switch_to(target.as_str(), 12)
+            }
+            fn forward_raw(&mut self, _code: u16, _value: i32) {
+                // WH_KEYBOARD_LL forwards natively
+            }
+            fn send_backspaces(&mut self, count: usize) {
+                self.vkbd.send_backspaces(count);
+            }
+            fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
+                let pairs: Vec<(u16, bool)> = keys.iter().map(|k| (k.code, k.shift)).collect();
+                self.vkbd.send_keystrokes(&pairs);
+            }
+            fn notify(&self, _title: &str, message: &str) {
+                eprintln!("[NOTIFY] {message}");
+            }
+            fn keyboard_names(&self) -> Vec<String> {
+                vec!["Windows WH_KEYBOARD_LL".to_string()]
+            }
+        }
+
+        let _lock = WindowsSingleInstanceLock::acquire();
+        let mut monitor = WindowsInputMonitor::new();
+        monitor.scan(true);
+        let mut backend = WinBackend {
+            vkbd: WindowsVirtualKeyboard::new(self.config.key_delay_ms),
+            layout_mgr: WindowsLayoutManager::new(),
+        };
+        self.start_update_checker();
+
+        eprintln!("[INFO] retype (Rust v{VERSION}) started on Windows");
+        while self.running.load(Ordering::SeqCst) {
+            let events = monitor.poll(Duration::from_millis(50));
+            for ev in events {
+                self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+            }
+        }
+        monitor.close();
+        Ok(())
+    }
+}

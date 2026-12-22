@@ -1,0 +1,389 @@
+//! Cross-platform Start-at-Login management (zero external dependencies).
+//!
+//! - Linux: systemd user service (`retype.service`) when installed, else `~/.config/autostart/retype.desktop`
+//! - macOS: `~/Library/LaunchAgents/me.uriv.retype.plist`
+//! - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `"Retype"`)
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const MAC_LAUNCH_AGENT_LABEL: &str = "me.uriv.retype";
+pub const WIN_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const WIN_RUN_VALUE: &str = "Retype";
+pub const LINUX_SYSTEMD_UNIT: &str = "retype.service";
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Return the argv used to start Retype at login.
+pub fn launch_command() -> Vec<String> {
+    let exe = env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "retype".to_string());
+    vec![exe, "run".to_string()]
+}
+
+pub fn mac_launch_agent_path(home: Option<&Path>) -> PathBuf {
+    let base = home.map(PathBuf::from).unwrap_or_else(home_dir);
+    base.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{MAC_LAUNCH_AGENT_LABEL}.plist"))
+}
+
+pub fn linux_autostart_desktop_path(config_home: Option<&Path>) -> PathBuf {
+    let base = match config_home {
+        Some(p) => p.to_path_buf(),
+        None => env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config")),
+    };
+    base.join("autostart").join("retype.desktop")
+}
+
+fn find_in_path(binary: &str) -> bool {
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&paths) {
+        let cand = dir.join(binary);
+        if cand.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_linux_systemd_unit(home: Option<&Path>) -> bool {
+    if !find_in_path("systemctl") {
+        return false;
+    }
+    let base = home.map(PathBuf::from).unwrap_or_else(home_dir);
+    let candidates = [
+        PathBuf::from("/usr/lib/systemd/user").join(LINUX_SYSTEMD_UNIT),
+        PathBuf::from("/lib/systemd/user").join(LINUX_SYSTEMD_UNIT),
+        PathBuf::from("/etc/systemd/user").join(LINUX_SYSTEMD_UNIT),
+        base.join(".config")
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT),
+    ];
+    candidates.iter().any(|p| p.is_file())
+}
+
+fn quote_cmd(args: &[String]) -> String {
+    args.iter()
+        .map(|part| {
+            if part.contains(' ') {
+                format!("\"{part}\"")
+            } else {
+                part.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render a macOS LaunchAgent XML property list.
+pub fn render_macos_plist(label: &str, program_args: &[String]) -> String {
+    let mut args_xml = String::new();
+    for arg in program_args {
+        args_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         {}\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>KeepAlive</key>\n\
+         \t<false/>\n\
+         \t<key>ProcessType</key>\n\
+         \t<string>Interactive</string>\n\
+         </dict>\n\
+         </plist>\n",
+        xml_escape(label),
+        args_xml
+    )
+}
+
+/// Render a Freedesktop XDG autostart `.desktop` entry for Linux.
+pub fn render_linux_desktop_entry(cmd_args: &[String]) -> String {
+    let cmd = quote_cmd(cmd_args);
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Retype\n\
+         Comment=Automatic Hebrew/English keyboard layout switcher\n\
+         Exec={cmd}\n\
+         Icon=retype\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+pub fn set_macos_launch_agent_at(
+    enabled: bool,
+    plist_path: &Path,
+    program_args: &[String],
+) -> io::Result<()> {
+    if enabled {
+        if let Some(parent) = plist_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let xml = render_macos_plist(MAC_LAUNCH_AGENT_LABEL, program_args);
+        fs::write(plist_path, xml)?;
+    } else if plist_path.exists() {
+        fs::remove_file(plist_path)?;
+    }
+    Ok(())
+}
+
+pub fn set_linux_desktop_autostart_at(
+    enabled: bool,
+    desktop_path: &Path,
+    cmd_args: &[String],
+) -> io::Result<()> {
+    if enabled {
+        if let Some(parent) = desktop_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = render_linux_desktop_entry(cmd_args);
+        fs::write(desktop_path, content)?;
+    } else if desktop_path.exists() {
+        fs::remove_file(desktop_path)?;
+    }
+    Ok(())
+}
+
+/// Return `true` if Start-at-Login is supported on this platform and install location.
+pub fn is_autostart_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // Avoid writing a LaunchAgent pointing into a transient mounted DMG volume.
+        if let Ok(exe) = env::current_exe() {
+            if exe.starts_with("/Volumes/") {
+                return false;
+            }
+            if let Ok(canon) = fs::canonicalize(&exe) {
+                if canon.starts_with("/Volumes/") {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        true
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Inspect whether Start-at-Login is currently enabled.
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_launch_agent_path(None).is_file()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let key = format!("HKCU\\{WIN_RUN_SUBKEY}");
+        Command::new("reg")
+            .args(["query", &key, "/v", WIN_RUN_VALUE])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if has_linux_systemd_unit(None) {
+            return Command::new("systemctl")
+                .args(["--user", "is-enabled", LINUX_SYSTEMD_UNIT])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        linux_autostart_desktop_path(None).is_file()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Enable or disable Start-at-Login. Returns `true` on success.
+pub fn set_autostart(enabled: bool) -> bool {
+    if !is_autostart_supported() {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = mac_launch_agent_path(None);
+        set_macos_launch_agent_at(enabled, &plist_path, &launch_command()).is_ok()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let key = format!("HKCU\\{WIN_RUN_SUBKEY}");
+        if enabled {
+            let cmd = quote_cmd(&launch_command());
+            Command::new("reg")
+                .args([
+                    "add",
+                    &key,
+                    "/v",
+                    WIN_RUN_VALUE,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &cmd,
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", &key, "/v", WIN_RUN_VALUE, "/f"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            true
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if has_linux_systemd_unit(None) {
+            let action = if enabled { "enable" } else { "disable" };
+            return Command::new("systemctl")
+                .args(["--user", action, LINUX_SYSTEMD_UNIT])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        let desktop_path = linux_autostart_desktop_path(None);
+        set_linux_desktop_autostart_at(enabled, &desktop_path, &launch_command()).is_ok()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = enabled;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_paths() {
+        let fake_home = Path::new("/tmp/fakehome");
+        assert_eq!(
+            mac_launch_agent_path(Some(fake_home)),
+            PathBuf::from("/tmp/fakehome/Library/LaunchAgents/me.uriv.retype.plist")
+        );
+        assert_eq!(
+            linux_autostart_desktop_path(Some(Path::new("/tmp/xdg"))),
+            PathBuf::from("/tmp/xdg/autostart/retype.desktop")
+        );
+    }
+
+    #[test]
+    fn test_render_macos_plist() {
+        let xml = render_macos_plist(
+            MAC_LAUNCH_AGENT_LABEL,
+            &["/Applications/Retype.app/Contents/MacOS/retype".into(), "run".into()],
+        );
+        assert!(xml.contains("<string>me.uriv.retype</string>"));
+        assert!(xml.contains("<string>/Applications/Retype.app/Contents/MacOS/retype</string>"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        assert!(xml.contains("<string>Interactive</string>"));
+    }
+
+    #[test]
+    fn test_render_linux_desktop_entry_quotes_spaces() {
+        let content = render_linux_desktop_entry(&["/opt/my apps/retype".into(), "run".into()]);
+        assert!(content.contains("[Desktop Entry]"));
+        assert!(content.contains("Exec=\"/opt/my apps/retype\" run\n"));
+        assert!(content.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn test_linux_and_macos_file_lifecycle() {
+        let dir = env::temp_dir().join(format!("retype_autostart_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let desktop = linux_autostart_desktop_path(Some(&dir));
+        let args = vec!["/usr/local/bin/retype".to_string(), "run".to_string()];
+        set_linux_desktop_autostart_at(true, &desktop, &args).unwrap();
+        assert!(desktop.is_file());
+        let txt = fs::read_to_string(&desktop).unwrap();
+        assert!(txt.contains("Exec=/usr/local/bin/retype run"));
+        set_linux_desktop_autostart_at(false, &desktop, &args).unwrap();
+        assert!(!desktop.exists());
+
+        let plist = mac_launch_agent_path(Some(&dir));
+        set_macos_launch_agent_at(true, &plist, &args).unwrap();
+        assert!(plist.is_file());
+        set_macos_launch_agent_at(false, &plist, &args).unwrap();
+        assert!(!plist.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

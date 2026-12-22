@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import math
 import struct
 import sys
@@ -19,7 +20,7 @@ def export_lang(lang: str, out_path: Path) -> None:
     # Sort descending by frequency so top_n_list(n) is simply the first n entries.
     items = sorted(freq_dict.items(), key=lambda kv: (-kv[1], kv[0]))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("wb") as f:
+    with gzip.open(out_path, "wb", compresslevel=9) as f:
         f.write(MAGIC)
         f.write(struct.pack("<II", VERSION, len(items)))
         for word, freq in items:
@@ -38,7 +39,7 @@ def main() -> int:
     root = Path(__file__).resolve().parent.parent
     models_dir = root / "models"
     for lang in ("en", "he"):
-        export_lang(lang, models_dir / f"wordfreq_{lang}.bin")
+        export_lang(lang, models_dir / f"wordfreq_{lang}.bin.gz")
     return 0
 
 

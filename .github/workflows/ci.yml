@@ -6,135 +6,50 @@ on:
   pull_request:
 
 jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit & parity tests
+        run: cargo test --release
+      - name: Build release binary & smoke-test CLI
+        run: |
+          cargo build --release
+          ./target/release/retype --version
+          ./target/release/retype test "akuo ,usv/ teh characteristcs user_id"
+
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-
-      - name: Run install.sh on macOS (simulating stock macOS PATH without ~/.local/bin)
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit & parity tests
+        run: cargo test --release
+      - name: Build release binary & smoke-test CLI
         run: |
-          CLEAN_PATH="$(echo "$PATH" | tr ':' '\n' | grep -v '\.local/bin' | paste -sd ':' -)"
-          PATH="$CLEAN_PATH" ./install.sh
+          cargo build --release
+          ./target/release/retype --version
+          ./target/release/retype test "akuo ,usv/ teh characteristcs user_id"
 
-      - name: Verify retype CLI is on stock PATH (via /opt/homebrew/bin symlink) and works
-        run: |
-          CLEAN_PATH="$(echo "$PATH" | tr ':' '\n' | grep -v '\.local/bin' | paste -sd ':' -)"
-          PATH="$CLEAN_PATH" command -v retype
-          PATH="$CLEAN_PATH" retype test "akuo gkho"
-          PATH="$CLEAN_PATH" retype test "יקךךם"
-
-      - name: Run unit tests via installed venv
-        run: .runtime-venv/bin/python -m unittest discover -s tests -v
-
-      - name: Probe real macOS Carbon TIS, Accessibility & CoreGraphics bindings
-        run: |
-          .runtime-venv/bin/python - <<'PY'
-          import ctypes
-          import sys
-          assert sys.platform == "darwin"
-          from retype.platform_mac import (
-              MacLayoutManager,
-              MacInputMonitor,
-              MacVirtualKeyboard,
-              is_accessibility_trusted,
-              _carbon,
-              _cf,
-              _cfstring_to_py,
-              kTISPropertyInputSourceID,
-              parse_mac_input_source_id,
-          )
-          _carbon.TISEnableInputSource.argtypes = [ctypes.c_void_p]
-          _carbon.TISEnableInputSource.restype = ctypes.c_int32
-
-          # List built-in macOS Hebrew/English source IDs and enable Hebrew for live switch test
-          arr = _carbon.TISCreateInputSourceList(None, True)
-          sample_ids = []
-          hebrew_src = None
-          for i in range(_cf.CFArrayGetCount(arr)):
-              src = _cf.CFArrayGetValueAtIndex(arr, i)
-              sid = _cfstring_to_py(_carbon.TISGetInputSourceProperty(src, kTISPropertyInputSourceID))
-              if any(k in sid.lower() for k in ("hebrew", ".us", ".abc")):
-                  sample_ids.append((sid, parse_mac_input_source_id(sid)))
-              if sid == "com.apple.keylayout.Hebrew":
-                  hebrew_src = src
-          print("Sample built-in macOS source IDs:", sample_ids)
-          assert hebrew_src is not None, "Expected com.apple.keylayout.Hebrew on macOS"
-          enable_rc = _carbon.TISEnableInputSource(hebrew_src)
-          print("TISEnableInputSource(Hebrew) rc:", enable_rc)
-          _cf.CFRelease(arr)
-
-          lm = MacLayoutManager()
-          cur = lm.get_current_layout()
-          sources = lm.get_sources()
-          print("Current layout:", cur)
-          print("Detected sources:", sources)
-          assert cur == "us", f"Expected 'us', got {cur!r}"
-          assert "us" in sources and "il" in sources, f"Expected both us & il in {sources!r}"
-
-          # Live real macOS layout switching test: us -> il -> us!
-          switched_il = lm.switch_to("il", lambda _m: None)
-          print("Switched to il:", switched_il, "current:", lm.get_current_layout())
-          assert switched_il and lm.get_current_layout() == "il"
-
-          switched_us = lm.switch_to("us", lambda _m: None)
-          print("Switched back to us:", switched_us, "current:", lm.get_current_layout())
-          assert switched_us and lm.get_current_layout() == "us"
-
-          trusted = is_accessibility_trusted(prompt=False)
-          print("AXIsProcessTrusted:", trusted)
-
-          vk = MacVirtualKeyboard(key_delay_ms=0.0)
-          assert vk._source is not None, "Expected valid private CGEventSource"
-          vk.close()
-
-          mon = MacInputMonitor()
-          print("Keyboards:", mon.keyboards, "permission_errors:", mon.permission_errors)
-          if trusted:
-              assert len(mon.keyboards) == 1
-          else:
-              assert mon.keyboards == [] and len(mon.permission_errors) == 1
-          print("CapsLock:", mon.is_capslock_on())
-          events, ready = mon.poll(timeout=0.05)
-          assert events == [] and ready == []
-          mon.close()
-
-          # Verify native macOS AppKit menu bar tray initializes and cleans up without crashing
-          from retype.tray import TrayController, create_tray
-          st = {"enabled": True, "minor_typo_correction": True, "toggle_hotkey": "double_rshift", "layout": "us", "switch_count": 0}
-          tray = create_tray(TrayController(lambda: st, lambda v: None, lambda v: None, lambda h: None, lambda: None))
-          started = tray.start()
-          print("macOS menu bar tray started:", started)
-          if started:
-              tray.refresh()
-              tray.pump()
-              tray.stop()
-          print("macOS live TIS switching, CoreGraphics & MenuBar probe OK!")
-          PY
-
-      - name: Run uninstall.sh --purge and verify clean removal
-        run: |
-          ./uninstall.sh --purge
-          test ! -e "$HOME/.local/bin/retype"
-          test ! -e "/opt/homebrew/bin/retype"
-          test ! -d ".runtime-venv"
-          test ! -d "$HOME/.config/retype"
-
-  linux:
-    runs-on: ubuntu-latest
+  windows:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install runtime deps & run tests
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit & parity tests
+        run: cargo test --release
+      - name: Build release binary & smoke-test CLI
         run: |
-          pip install numpy wordfreq
-          python -m unittest discover -s tests -v
-          bash -n install.sh
-          bash -n uninstall.sh
+          cargo build --release
+          .\target\release\retype.exe --version
+          .\target\release\retype.exe test "akuo ,usv/ teh characteristcs user_id"
 
   report-worker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: report-worker
@@ -142,7 +57,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: report-worker/package-lock.json
       - name: Install dependencies
@@ -152,47 +67,4 @@ jobs:
       - name: Run unit tests
         run: npm test
       - name: Dry-run Worker bundle
-        run: npm run build:check
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install runtime deps
-        run: pip install numpy wordfreq
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
-      - name: Probe Windows layout, input hooks & tray APIs
-        run: |
-          python -c "from retype.platform_win import WindowsLayoutManager; lm = WindowsLayoutManager(); print('Win layout:', lm.get_current_layout(), 'sources:', lm.get_sources())"
-          python -c "from retype.platform_win import WindowsInputMonitor; m = WindowsInputMonitor(); assert m._ready.wait(timeout=2.0), 'hook thread did not start'; assert m._h_kbd, f'invalid keyboard hook: {m._h_kbd!r}'; evs, _ = m.poll(timeout=0.05); m.close(); assert m._h_kbd is None, 'keyboard hook not unhooked'; print('Win input hooks OK, polled:', len(evs))"
-          python -c "from retype.tray import TrayController, create_tray; st = {'enabled': True, 'minor_typo_correction': True, 'toggle_hotkey': 'double_rshift', 'layout': 'us', 'switch_count': 0}; t = create_tray(TrayController(lambda: st, lambda v: None, lambda v: None, lambda h: None, lambda: None)); ok = t.start(); print('Win tray started:', ok); t.refresh(); t.stop()"
-      - name: Build and smoke-test Windows PyInstaller bundle
-        timeout-minutes: 10
-        shell: pwsh
-        env:
-          PYTHONUTF8: "1"
-        run: |
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $OutputEncoding = [System.Text.Encoding]::UTF8
-          python -m pip install -e . "pyinstaller>=6.10"
-          $env:RETYPE_ICON_DIR = (Join-Path $PWD "build\icons")
-          python packaging\make_icons.py $env:RETYPE_ICON_DIR
-          pyinstaller --noconfirm --clean packaging\retype.spec
-          $exe = "dist\Retype\Retype.exe"
-          if (-not (Test-Path $exe)) { throw "Missing $exe" }
-          $ver = (& $exe --version 2>&1 | Out-String).Trim()
-          Write-Host "Bundled version (exit=$LASTEXITCODE): $ver"
-          if ($LASTEXITCODE -ne 0) { throw "Version smoke test exited with $LASTEXITCODE" }
-          if (-not $ver) { throw "Version smoke test returned empty output" }
-          $out1 = (& $exe test "akuo gkho" 2>&1 | Out-String)
-          Write-Host "Hebrew switch (exit=$LASTEXITCODE):`n$out1"
-          if ($LASTEXITCODE -ne 0) { throw "Hebrew switch smoke test exited with $LASTEXITCODE" }
-          if ($out1 -notmatch "שלום") { throw "Hebrew switch smoke test failed" }
-          $out2 = (& $exe test "יקךךם" 2>&1 | Out-String)
-          Write-Host "English switch (exit=$LASTEXITCODE):`n$out2"
-          if ($LASTEXITCODE -ne 0) { throw "English switch smoke test exited with $LASTEXITCODE" }
-          if ($out2 -notmatch "hello") { throw "English switch smoke test failed" }
+        run: npx wrangler deploy --dry-run --outdir /tmp/report-worker-dist
