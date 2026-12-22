@@ -116,6 +116,11 @@ fn detector_handles_layout_switches_typos_and_code() {
     assert_eq!(det.suggest_minor_typo(&ks_dstill, Layout::Us, &[]).unwrap().to_text, "still");
     let ks_fdeels = string_to_keystrokes("fdeels", Layout::Us).unwrap();
     assert_eq!(det.suggest_minor_typo(&ks_fdeels, Layout::Us, &[]).unwrap().to_text, "feels");
+    let ks_beter = string_to_keystrokes("beter", Layout::Us).unwrap();
+    assert_eq!(det.suggest_minor_typo(&ks_beter, Layout::Us, &[]).unwrap().to_text, "better");
+    assert_eq!(det.suggest_space_merge("i", "f", Layout::Us).as_deref(), Some("if"));
+    assert_eq!(det.suggest_space_merge("t", "hing", Layout::Us).as_deref(), Some("thing"));
+    assert!(det.suggest_space_merge("a", "dog", Layout::Us).is_none());
 }
 
 #[test]

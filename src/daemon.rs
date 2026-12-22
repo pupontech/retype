@@ -700,6 +700,41 @@ impl RetypeDaemon {
                 }
 
                 if self.config.minor_typo_correction {
+                    // Check accidental-space merge with previous 1-char word (e.g. 'i f' -> 'if', 't hing' -> 'thing')
+                    if let Some((prev_keys, prev_trig, prev_lay)) = self.prev_ambig_words.back() {
+                        if *prev_lay == cur_layout && prev_keys.len() == 1 && prev_trig.code == KEY_SPACE {
+                            let prev_txt = render_keystrokes(prev_keys, cur_layout);
+                            let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
+                            if let Some(merged) = self.detector.suggest_space_merge(&prev_txt, &cur_txt, cur_layout) {
+                                if let Some(new_keys) = string_to_keystrokes(&merged, cur_layout) {
+                                    let del_len = prev_keys.len() + 1 + self.word_buf.len();
+                                    let released = backend.release_all_held();
+                                    let held_mods: Vec<u16> = released
+                                        .into_iter()
+                                        .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                        .collect();
+                                    thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                    backend.send_backspaces(del_len);
+                                    backend.send_keystrokes(&new_keys);
+                                    for &mc in &held_mods {
+                                        backend.forward_raw(mc, 1);
+                                    }
+                                    if !held_mods.is_empty() {
+                                        thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                    }
+                                    backend.forward_raw(trigger_ks.code, 1);
+                                    let from_pair = format!("{prev_txt} {cur_txt}");
+                                    self.record_switch(cur_layout, cur_layout, &from_pair, &merged, "typo:space(merge)");
+                                    eprintln!("[INFO] Space-merge fix [{}]: {:?} -> {:?}", cur_layout.as_str(), from_pair, merged);
+                                    self.prev_ambig_words.clear();
+                                    self.push_prev_word(merged);
+                                    self.clear_word();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
                     let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
                     let typo = self
                         .detector

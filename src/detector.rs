@@ -505,8 +505,20 @@ impl LanguageDetector {
             && pred.target_zipf >= 4.2
             && delta_lm >= 0.70
             && pred.prob >= 0.60;
+        // High-confidence omitted double-letter fix for low-Zipf misspellings
+        // (e.g. 'beter' -> 'better', 'hapen' -> 'happen', 'diferent' -> 'different')
+        let strong_low_zipf_1edit = cur_z <= 2.8
+            && first_match
+            && pred.align.dl_ops == 1
+            && pred.align.del_dbl == 1
+            && pred.target_zipf >= 5.0
+            && pred.target_zipf >= cur_z + 2.6
+            && delta_lm >= 0.35
+            && pred
+                .runner_up_align
+                .map_or(true, |r| r.cost >= pred.align.cost + 0.25 || pred.target_zipf >= pred.runner_up_zipf + 1.5);
 
-        if (pred.prob >= threshold || strong_oov_1edit || strong_oov_swap_or_double)
+        if (pred.prob >= threshold || strong_oov_1edit || strong_oov_swap_or_double || strong_low_zipf_1edit)
             && pred.target_zipf >= cur_z + 1.4
         {
             let kind = if pred.align.swap_xhand + pred.align.swap_shand > 0 {
@@ -696,6 +708,39 @@ impl LanguageDetector {
                 kind: "split".to_string(),
                 reason: format!("typo:split(z:{cur_z:.1}->{split_z:.1})"),
             });
+        }
+        None
+    }
+
+    /// Detect accidental-space split typos across two adjacent tokens (e.g. `i f` -> `if`, `t hing` -> `thing`).
+    pub fn suggest_space_merge(&self, prev_word: &str, cur_word: &str, layout: Layout) -> Option<String> {
+        let p = prev_word.trim();
+        let c = cur_word.trim();
+        let p_len = p.chars().count();
+        let c_len = c.chars().count();
+        if p_len != 1 || c_len == 0 || c_len > 10 {
+            return None;
+        }
+        let pl = if layout == Layout::Us { p.to_lowercase() } else { p.to_string() };
+        let cl = if layout == Layout::Us { c.to_lowercase() } else { c.to_string() };
+        if !is_valid_script(&pl, layout) || !is_valid_script(&cl, layout) {
+            return None;
+        }
+        let wf = self.wf(layout);
+        // Never merge if `cur` is already a real standalone word (e.g. "a dog", "i think")
+        let cur_z = wf.zipf(&cl);
+        let cur_is_real = if c_len == 1 {
+            matches!(cl.as_str(), "a" | "i")
+        } else {
+            cur_z >= 3.2
+        };
+        if cur_is_real {
+            return None;
+        }
+        let merged = format!("{pl}{cl}");
+        let mz = wf.zipf(&merged);
+        if mz >= 5.2 && (c_len == 1 || mz >= cur_z + 2.5) {
+            return Some(preserve_case(p, &merged));
         }
         None
     }
