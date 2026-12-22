@@ -207,6 +207,11 @@ fn blend_gray_over(dst: (f64, f64), src_luma: f64, src_alpha: f64) -> (f64, f64)
 /// - Active: clean white opposite swap arrows with a subtle black keyline.
 /// - Paused: dimmed swap arrows with a diagonal slash (`\`).
 pub fn render_icon_rgba(active: bool, size: usize) -> Vec<u8> {
+    render_icon_rgba_rotated(active, size, 0.0)
+}
+
+/// Render the swap-arrows (`⇄`) icon rotated clockwise by `angle_deg` around its center.
+pub fn render_icon_rgba_rotated(active: bool, size: usize, angle_deg: f64) -> Vec<u8> {
     let mut buf = vec![0u8; size * size * 4];
     if size == 0 {
         return buf;
@@ -230,11 +235,18 @@ pub fn render_icon_rgba(active: bool, size: usize) -> Vec<u8> {
     let slash_r = 0.044_f64.max(0.68 * px);
     let slash_gap = 0.052_f64.max(1.0 * px);
 
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
     for y in 0..size {
-        let uy = (y as f64 + 0.5) * px;
+        let vy = (y as f64 + 0.5) * px - 0.5;
         let row_off = y * size * 4;
         for x in 0..size {
-            let ux = (x as f64 + 0.5) * px;
+            let vx = (x as f64 + 0.5) * px - 0.5;
+            // Inverse-rotate sample point so the glyph rotates clockwise by `angle_deg`.
+            let ux = 0.5 + vx * cos_a + vy * sin_a;
+            let uy = 0.5 - vx * sin_a + vy * cos_a;
             let mut d_raw = f64::INFINITY;
             for &(x1, y1, x2, y2) in &ARROW_SEGS {
                 let d = dist_seg(ux, uy, x1, y1, x2, y2);
@@ -288,44 +300,6 @@ pub fn render_icon_rgba(active: bool, size: usize) -> Vec<u8> {
         }
     }
     buf
-}
-
-/// Shift an RGBA icon by `(dx, dy)` pixels and optionally tint it (for unmistakable taskbar shake feedback).
-pub fn shift_and_tint_rgba(
-    rgba: &[u8],
-    size: usize,
-    dx: isize,
-    dy: isize,
-    tint: Option<(u8, u8, u8)>,
-) -> Vec<u8> {
-    let mut out = vec![0u8; size * size * 4];
-    let sz = size as isize;
-    for y in 0..sz {
-        let sy = y - dy;
-        if sy < 0 || sy >= sz {
-            continue;
-        }
-        for x in 0..sz {
-            let sx = x - dx;
-            if sx >= 0 && sx < sz {
-                let src_idx = ((sy * sz + sx) * 4) as usize;
-                let dst_idx = ((y * sz + x) * 4) as usize;
-                let a = rgba[src_idx + 3];
-                if a == 0 {
-                    continue;
-                }
-                if let Some((tr, tg, tb)) = tint {
-                    out[dst_idx] = tr;
-                    out[dst_idx + 1] = tg;
-                    out[dst_idx + 2] = tb;
-                    out[dst_idx + 3] = a;
-                } else {
-                    out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Convert RGBA byte buffer to big-endian ARGB32 (Linux StatusNotifierItem `IconPixmap` format).
@@ -561,14 +535,14 @@ mod linux_tray {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const LINUX_ICON_SIZES: [usize; 4] = [16, 24, 32, 48];
+    const SPIN_ANGLES_DEG: [f64; 6] = [30.0, 65.0, 105.0, 145.0, 192.0, 174.0];
 
     struct KsniRetypeTray {
         ctrl: Arc<TrayController>,
         icons_active: Vec<ksni::Icon>,
         icons_paused: Vec<ksni::Icon>,
-        icons_shake_left: Vec<ksni::Icon>,
-        icons_shake_right: Vec<ksni::Icon>,
-        /// 0 = normal, 1 = shake left, 2 = shake right
+        icons_spin: Vec<Vec<ksni::Icon>>,
+        /// 0 = normal, 1..=SPIN_ANGLES_DEG.len() = spin frames
         shake_frame: u8,
     }
 
@@ -586,16 +560,14 @@ mod linux_tray {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            match self.shake_frame {
-                1 => self.icons_shake_left.clone(),
-                2 => self.icons_shake_right.clone(),
-                _ => {
-                    if (self.ctrl.get_state)().enabled {
-                        self.icons_active.clone()
-                    } else {
-                        self.icons_paused.clone()
-                    }
-                }
+            let idx = self.shake_frame as usize;
+            if idx >= 1 && idx <= self.icons_spin.len() {
+                return self.icons_spin[idx - 1].clone();
+            }
+            if (self.ctrl.get_state)().enabled {
+                self.icons_active.clone()
+            } else {
+                self.icons_paused.clone()
             }
         }
 
@@ -760,50 +732,27 @@ mod linux_tray {
                     data: data.clone(),
                 })
                 .collect();
-            let shake_left: Vec<ksni::Icon> = LINUX_ICON_SIZES
+            let icons_spin: Vec<Vec<ksni::Icon>> = SPIN_ANGLES_DEG
                 .iter()
-                .map(|&sz| {
-                    let dx = -((sz as isize) / 5).max(3);
-                    let dy = -((sz as isize) / 10).max(1);
-                    let shifted = shift_and_tint_rgba(
-                        &render_icon_rgba(true, sz),
-                        sz,
-                        dx,
-                        dy,
-                        Some((255, 195, 45)),
-                    );
-                    ksni::Icon {
-                        width: sz as i32,
-                        height: sz as i32,
-                        data: rgba_to_argb_network(&shifted),
-                    }
-                })
-                .collect();
-            let shake_right: Vec<ksni::Icon> = LINUX_ICON_SIZES
-                .iter()
-                .map(|&sz| {
-                    let dx = ((sz as isize) / 5).max(3);
-                    let dy = ((sz as isize) / 10).max(1);
-                    let shifted = shift_and_tint_rgba(
-                        &render_icon_rgba(true, sz),
-                        sz,
-                        dx,
-                        dy,
-                        Some((85, 225, 255)),
-                    );
-                    ksni::Icon {
-                        width: sz as i32,
-                        height: sz as i32,
-                        data: rgba_to_argb_network(&shifted),
-                    }
+                .map(|&deg| {
+                    LINUX_ICON_SIZES
+                        .iter()
+                        .map(|&sz| {
+                            let rot = render_icon_rgba_rotated(true, sz, deg);
+                            ksni::Icon {
+                                width: sz as i32,
+                                height: sz as i32,
+                                data: rgba_to_argb_network(&rot),
+                            }
+                        })
+                        .collect()
                 })
                 .collect();
             let tray = KsniRetypeTray {
                 ctrl: Arc::clone(&self.ctrl),
                 icons_active: active_icons,
                 icons_paused: paused_icons,
-                icons_shake_left: shake_left,
-                icons_shake_right: shake_right,
+                icons_spin,
                 shake_frame: 0,
             };
             use ksni::blocking::TrayMethods;
@@ -867,12 +816,11 @@ mod linux_tray {
                 let handle = h.clone();
                 let flag = Arc::clone(&self.shaking);
                 std::thread::spawn(move || {
-                    for frame in [1u8, 2, 1, 2, 1, 2, 0] {
+                    for frame in 1u8..=(SPIN_ANGLES_DEG.len() as u8) {
                         handle.update(move |t| t.shake_frame = frame);
-                        if frame != 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(90));
-                        }
+                        std::thread::sleep(std::time::Duration::from_millis(60));
                     }
+                    handle.update(|t| t.shake_frame = 0);
                     flag.store(false, Ordering::SeqCst);
                 });
             }
@@ -1933,25 +1881,6 @@ mod win_tray {
                 PostMessageW(h, WM_NOTIFY, 0, 0);
             }
             true
-        }
-
-        fn shake(&mut self) {
-            if let Some(ref h) = self.ksni_handle {
-                if self.shaking.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let handle = h.clone();
-                let flag = Arc::clone(&self.shaking);
-                std::thread::spawn(move || {
-                    for frame in [1u8, 2, 1, 2, 1, 2, 0] {
-                        handle.update(move |t| t.shake_frame = frame);
-                        if frame != 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(90));
-                        }
-                    }
-                    flag.store(false, Ordering::SeqCst);
-                });
-            }
         }
 
         fn pump(&mut self) {}
