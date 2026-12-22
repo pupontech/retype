@@ -176,3 +176,16 @@ fn golden_detector_parity_report() {
     assert_eq!(fp_on_keep, 0, "False positives on keep cases!");
     assert_eq!(exact, cases.len(), "Expected 100% golden parity!");
 }
+
+#[test]
+fn context_lookahead_replaces_prev_returns_both_words_once() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let prev_ctx: Vec<String> = ["where"].iter().map(|s| s.to_string()).collect();
+    let k_ware = string_to_keystrokes("ware", Layout::Us).unwrap();
+    let k_you = string_to_keystrokes("you", Layout::Us).unwrap();
+    let (td, replaces_prev) = det
+        .suggest_context_typo(&k_ware, &k_you, Layout::Us, &prev_ctx)
+        .expect("Expected 'where ware you' -> 'where are you'");
+    assert!(replaces_prev);
+    assert_eq!(td.to_text, "are you");
+}

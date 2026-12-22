@@ -383,6 +383,63 @@ impl RetypeDaemon {
                     }
                 }
             }
+
+            if let Some((prev_keys, prev_trig, prev_lay)) = self.prev_word_entry.clone() {
+                if prev_lay == cur_layout && prev_trig.code == KEY_SPACE {
+                    let prev_ctx = if prev_vec.len() > 1 {
+                        &prev_vec[..prev_vec.len() - 1]
+                    } else {
+                        &[]
+                    };
+                    if let Some((td, replaces_prev)) =
+                        self.detector.suggest_context_typo(&prev_keys, &self.word_buf, cur_layout, prev_ctx)
+                    {
+                        if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
+                            let del_len = if replaces_prev {
+                                prev_keys.len() + 1 + self.word_buf.len()
+                            } else {
+                                self.word_buf.len()
+                            };
+                            if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
+                                let _ = backend.release_all_held();
+                                thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                backend.send_backspaces(del_len);
+                                backend.send_keystrokes(&new_keys);
+                                if replaces_prev {
+                                    if let Some((fixed_prev, fixed_cur)) = td.to_text.split_once(' ') {
+                                        if let Some(pk) = string_to_keystrokes(fixed_prev, cur_layout) {
+                                            self.prev_word_entry = Some((pk, prev_trig, cur_layout));
+                                        }
+                                        if let Some(ck) = string_to_keystrokes(fixed_cur, cur_layout) {
+                                            self.word_buf = ck;
+                                        }
+                                        let _ = self.prev_words.pop_back();
+                                        self.push_prev_word(fixed_prev.to_string());
+                                    }
+                                } else {
+                                    self.word_buf = new_keys;
+                                }
+                                self.last_typo_fix = Some((td.from_text.clone(), td.to_text.clone(), Instant::now()));
+                                self.typo_bs_count = 0;
+                                self.record_switch(
+                                    cur_layout,
+                                    cur_layout,
+                                    &td.from_text,
+                                    &td.to_text,
+                                    &td.reason,
+                                );
+                                eprintln!(
+                                    "[INFO] Idle context typo fix [{}] ({}): {:?} -> {:?}",
+                                    cur_layout.as_str(),
+                                    td.reason,
+                                    td.from_text,
+                                    td.to_text
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -791,12 +848,7 @@ impl RetypeDaemon {
                                 self.detector.suggest_context_typo(&prev_keys, &self.word_buf, cur_layout, prev_ctx)
                             {
                                 if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
-                                    let replace_str = if replaces_prev {
-                                        let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
-                                        format!("{} {cur_txt}", td.to_text)
-                                    } else {
-                                        td.to_text.clone()
-                                    };
+                                    let replace_str = td.to_text.clone();
                                     let del_len = if replaces_prev {
                                         prev_keys.len() + 1 + self.word_buf.len()
                                     } else {
@@ -824,7 +876,14 @@ impl RetypeDaemon {
                                         eprintln!("[INFO] Context typo fix [{}] ({}): {:?} -> {:?}", cur_layout.as_str(), td.reason, td.from_text, td.to_text);
                                         self.prev_ambig_words.clear();
                                         self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
-                                        self.push_prev_word(td.to_text);
+                                        if replaces_prev {
+                                            let _ = self.prev_words.pop_back();
+                                            for tok in td.to_text.split_whitespace() {
+                                                self.push_prev_word(tok.to_string());
+                                            }
+                                        } else {
+                                            self.push_prev_word(td.to_text);
+                                        }
                                         self.clear_word();
                                         return;
                                     }
