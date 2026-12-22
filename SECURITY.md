@@ -7,14 +7,15 @@
 - **100% offline inference:** During normal typing, the daemon (`retype/daemon.py`), language detector (`retype/detector.py`), and pure-NumPy neural models (`retype/typo_model.py`, `retype/context_lm.py`, `models/*.npz`) make **zero** HTTP, TCP, or UDP network calls.
 - **No background telemetry, no analytics, no cloud fallback:** Nothing you type ever leaves your machine automatically.
 - **Local-only IPC:** On Unix systems, the daemon binds a local `AF_UNIX` control socket with owner-only `0o600` permissions (`retype/daemon.py`) strictly for local CLI commands (`retype status`, `retype toggle`, `retype pause`, `retype resume`, `retype reporting off`).
-- **Explicit user-triggered network actions only:** The only times `retype` touches the network are when you explicitly trigger:
-  1. **An issue report** via the report hotkey (**Double-tap Right Ctrl**, or `retype report`), and only after strict local privacy verification passes (details below).
+- **Explicit user-triggered & minimal read-only network actions:**
+  1. **An issue report** via the report hotkey (**Double-tap Right Ctrl**, or `retype report`), only when explicitly triggered and only after strict local privacy verification passes (details below).
   2. **`retype update`** (`retype/cli.py`), which runs `git pull --ff-only` when you explicitly invoke it.
+  3. **Anonymous update check (opt-out):** Once every 24 hours (or when you click **Check for Updates…** in the tray), `retype` performs a single anonymous, read-only `GET https://retype.uriv.me/version.json` to compare the latest release version locally against your installed version. No current version, OS, machine ID, or typed text is sent. Disable anytime with `retype updates off` (or `RETYPE_NO_UPDATE_CHECK=1`).
 
 ## 2. In-Memory Ring Buffer & Explicit Hotkey Issue Reporting
 
 - While running, `retype` keeps a short, rolling **in-memory** buffer (`FlightRecorder` in `retype/reports.py`: capped at 480 raw key events / 80 decisions / 60 seconds) strictly in RAM.
-- **No typed text is written to disk** during normal typing. (`~/.config/retype/state.json` stores only a local correction counter and a boolean flag so the one-time notification introducing the report hotkey is shown at most once.)
+- **No typed text is written to disk** during normal typing. (`~/.config/retype/state.json` stores only a local correction counter, one-time hint flags, and the last update-check timestamp/version.)
 - When **you explicitly trigger an issue report** (Double-tap Right Ctrl or `retype report`):
   1. A full local snapshot is appended to `~/.config/retype/reports.jsonl` for your own inspection.
   2. Before any upload is attempted, `retype` extracts only a **bounded sentence snippet** around the recent word/mistake plus a concise summary of recent detector decisions, layout, OS, and app version — **never** the raw 60-second keystroke dump.

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
+from . import __version__
 from .config import (
     REPORT_HINT_CORRECTION_THRESHOLD,
     VALID_TOGGLE_HOTKEYS,
@@ -93,6 +94,17 @@ from .keycodes import (
 from .platform_factory import create_platform_backends
 from .reports import FlightRecorder, append_report, summarize_word_timing
 from .tray import BaseTray, TrayController, create_tray
+from .update_check import (
+    DEFAULT_DOWNLOAD_URL,
+    UPDATE_CHECK_INTERVAL_S,
+    UPDATE_CHECK_STARTUP_DELAY_S,
+    UpdateCheckResult,
+    fetch_latest_version,
+    format_update_toast,
+    is_newer_version,
+    is_update_check_disabled_by_env,
+    open_download_url,
+)
 
 log = logging.getLogger("retype")
 
@@ -252,6 +264,7 @@ class RetypeDaemon:
         report_uploader: Optional[Callable[[Dict[str, Any], str], Any]] = None,
         usage_state_path: Optional[Path] = None,
         report_hint_threshold: int = REPORT_HINT_CORRECTION_THRESHOLD,
+        update_checker: Optional[Callable[[], UpdateCheckResult]] = None,
     ) -> None:
         self.config = config
         self.enabled = config.enabled
@@ -343,6 +356,11 @@ class RetypeDaemon:
         self._recent_switches: Deque[dict] = deque(maxlen=15)
         self._switch_count = 0
         self._report_uploader = report_uploader
+        self._update_checker = update_checker
+        self._update_stop_event = threading.Event()
+        self._update_check_lock = threading.Lock()
+        self._update_check_in_flight = False
+        self._update_thread: Optional[threading.Thread] = None
         self._usage_state_path = usage_state_path
         self._report_hint_threshold = max(1, int(report_hint_threshold))
         if self._usage_state_path is not None:
@@ -427,6 +445,7 @@ class RetypeDaemon:
             self._flush_usage_state()
 
     def _cleanup(self) -> None:
+        self._update_stop_event.set()
         self._flush_usage_state()
         if self._tray is not None:
             try:
@@ -3376,6 +3395,101 @@ class RetypeDaemon:
             "ENABLED" if self.config.reporting_enabled else "DISABLED (local-only)",
         )
 
+    def _get_update_status(self) -> Tuple[bool, str, str]:
+        latest = str(self._usage_state.latest_known_version or "").strip()
+        url = str(self._usage_state.latest_download_url or "").strip() or DEFAULT_DOWNLOAD_URL
+        if latest and is_newer_version(latest, __version__):
+            return True, latest, url
+        return False, latest, url
+
+    def set_check_updates(self, enabled: bool) -> None:
+        self.config.check_updates = bool(enabled)
+        if self._owns_vkbd:
+            self.config.save()
+        log.info(
+            "Periodic update check %s",
+            "ENABLED" if self.config.check_updates else "DISABLED",
+        )
+        if self.config.check_updates and self.running:
+            self._start_update_checker()
+
+    def open_update_url(self) -> bool:
+        _, _, url = self._get_update_status()
+        return open_download_url(url)
+
+    def _run_update_check_sync(self, *, manual: bool = False) -> Optional[UpdateCheckResult]:
+        with self._update_check_lock:
+            if self._update_check_in_flight:
+                return None
+            self._update_check_in_flight = True
+        try:
+            checker = self._update_checker or fetch_latest_version
+            res = checker()
+        except Exception as exc:
+            res = UpdateCheckResult(
+                ok=False,
+                current_version=__version__,
+                error=str(exc) or exc.__class__.__name__,
+            )
+        finally:
+            with self._update_check_lock:
+                self._update_check_in_flight = False
+
+        now = time.time()
+        should_notify_msg: Optional[str] = None
+        with self._ipc_lock:
+            self._usage_state.last_update_check_ts = now
+            if res.ok:
+                self._usage_state.latest_known_version = res.latest_version
+                self._usage_state.latest_download_url = res.download_url or DEFAULT_DOWNLOAD_URL
+                if res.update_available:
+                    if manual or res.latest_version != self._usage_state.last_notified_version:
+                        self._usage_state.last_notified_version = res.latest_version
+                        should_notify_msg = format_update_toast(
+                            res.latest_version,
+                            current_version=res.current_version,
+                        )
+                elif manual:
+                    should_notify_msg = f"Retype v{res.current_version} is up to date."
+            elif manual:
+                should_notify_msg = f"Could not check for updates ({res.error})."
+            self._usage_unsaved_delta += 1
+            self._flush_usage_state()
+            self._refresh_tray()
+
+        if should_notify_msg:
+            self._notify(should_notify_msg, timeout_ms=8000, force_show=True)
+        return res
+
+    def check_for_updates_now(self, *, manual: bool = True) -> None:
+        threading.Thread(
+            target=self._run_update_check_sync,
+            kwargs={"manual": manual},
+            daemon=True,
+            name="retype-update-check",
+        ).start()
+
+    def _start_update_checker(self) -> None:
+        if not self._owns_vkbd or not self.config.check_updates or is_update_check_disabled_by_env():
+            return
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            if self._update_stop_event.wait(UPDATE_CHECK_STARTUP_DELAY_S):
+                return
+            while not self._update_stop_event.is_set() and self.running:
+                if self.config.check_updates and not is_update_check_disabled_by_env():
+                    elapsed = time.time() - float(self._usage_state.last_update_check_ts or 0.0)
+                    if elapsed >= UPDATE_CHECK_INTERVAL_S:
+                        self._run_update_check_sync(manual=False)
+                if self._update_stop_event.wait(3600.0):
+                    return
+
+        t = threading.Thread(target=_loop, daemon=True, name="retype-update-poller")
+        self._update_thread = t
+        t.start()
+
     def request_quit(self) -> None:
         log.info("Quit requested from taskbar/IPC")
         self.running = False
@@ -4293,6 +4407,13 @@ class RetypeDaemon:
                 self.set_reporting_enabled(True)
             elif arg in ("off", "0", "false"):
                 self.set_reporting_enabled(False)
+        elif cmd == "updates":
+            if arg in ("on", "1", "true"):
+                self.set_check_updates(True)
+            elif arg in ("off", "0", "false"):
+                self.set_check_updates(False)
+        elif cmd == "check_updates":
+            self.check_for_updates_now(manual=True)
         elif cmd == "auto_report":
             if arg in ("on", "1", "true"):
                 self.set_auto_report_on_edit(True)
@@ -4320,7 +4441,9 @@ class RetypeDaemon:
             self._refresh_tray()
             log.info("Reloaded config and word lists")
 
+        update_available, latest_version, latest_download_url = self._get_update_status()
         resp = {
+            "version": __version__,
             "running": self.running,
             "enabled": self.enabled,
             "minor_typo_correction": self.config.minor_typo_correction,
@@ -4330,6 +4453,10 @@ class RetypeDaemon:
             "report_toast": self.config.report_toast,
             "auto_report_toast": self.config.auto_report_toast,
             "reporting_enabled": self.config.reporting_enabled,
+            "check_updates": self.config.check_updates,
+            "update_available": update_available,
+            "latest_version": latest_version,
+            "latest_download_url": latest_download_url,
             "pid": os.getpid(),
             "uptime_s": int(time.time() - self._started_at),
             "current_layout": self.layout_mgr.get_current_layout(),
@@ -4362,8 +4489,9 @@ class RetypeDaemon:
                     return fn(*args, **kwargs)
             return _wrapped
 
-        ctrl = TrayController(
-            get_state=_locked(lambda: {
+        def _tray_state() -> dict:
+            update_available, latest_version, latest_download_url = self._get_update_status()
+            return {
                 "enabled": self.enabled,
                 "minor_typo_correction": self.config.minor_typo_correction,
                 "toggle_hotkey": self.config.toggle_hotkey,
@@ -4373,7 +4501,13 @@ class RetypeDaemon:
                 "switch_count": self._switch_count,
                 "autostart_supported": is_autostart_supported(),
                 "autostart_enabled": is_autostart_enabled(),
-            }),
+                "update_available": update_available,
+                "latest_version": latest_version,
+                "latest_download_url": latest_download_url,
+            }
+
+        ctrl = TrayController(
+            get_state=_locked(_tray_state),
             set_enabled=_locked(lambda v: self.set_enabled(v, source="tray")),
             set_minor_typo_correction=_locked(self.set_minor_typo_correction),
             set_toggle_hotkey=_locked(self.set_toggle_hotkey),
@@ -4381,6 +4515,8 @@ class RetypeDaemon:
             set_autostart=lambda v: set_autostart(v),
             set_report_hotkey=_locked(self.set_report_hotkey),
             set_auto_report_on_edit=_locked(self.set_auto_report_on_edit),
+            open_update_url=self.open_update_url,
+            check_for_updates=lambda: self.check_for_updates_now(manual=True),
         )
         tray = create_tray(ctrl)
         if tray.start():
@@ -4413,6 +4549,7 @@ class RetypeDaemon:
         self._setup_ipc()
         self.running = True
         self._start_tray()
+        self._start_update_checker()
 
         def _stop(signum, _frame):
             log.info("Received signal %d, shutting down...", signum)

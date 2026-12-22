@@ -158,6 +158,8 @@ class TrayController:
         open_accessibility_settings: Optional[Callable[[], None]] = None,
         set_report_hotkey: Optional[Callable[[str], None]] = None,
         set_auto_report_on_edit: Optional[Callable[[bool], None]] = None,
+        open_update_url: Optional[Callable[[], Any]] = None,
+        check_for_updates: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.get_state = get_state
         self.set_enabled = set_enabled
@@ -168,10 +170,17 @@ class TrayController:
         self.open_accessibility_settings = open_accessibility_settings
         self.set_report_hotkey = set_report_hotkey
         self.set_auto_report_on_edit = set_auto_report_on_edit
+        self.open_update_url = open_update_url
+        self.check_for_updates = check_for_updates
 
 
 def _has_report_settings(ctrl: TrayController) -> bool:
     return ctrl.set_report_hotkey is not None or ctrl.set_auto_report_on_edit is not None
+
+
+def _update_available_label(st: Dict[str, Any]) -> str:
+    latest = str(st.get("latest_version") or "").strip()
+    return f"Update available (v{latest}) ↗" if latest else "Update available ↗"
 
 
 class BaseTray:
@@ -296,6 +305,8 @@ _ID_QUIT = 7
 _ID_AUTOSTART = 8
 _ID_OPEN_ACCESSIBILITY = 9
 _ID_REPORT_SETTINGS = 10
+_ID_UPDATE_AVAILABLE = 11
+_ID_CHECK_UPDATES = 12
 _ID_HOTKEY_BASE = 100  # 100 + index in TOGGLE_HOTKEY_OPTIONS
 
 
@@ -454,6 +465,14 @@ class LinuxStatusNotifierTray(BaseTray):
                 "label": GLib.Variant("s", "Issue Reporting…"),
                 "enabled": GLib.Variant("b", True),
             },
+            _ID_UPDATE_AVAILABLE: {
+                "label": GLib.Variant("s", _update_available_label(st)),
+                "enabled": GLib.Variant("b", True),
+            },
+            _ID_CHECK_UPDATES: {
+                "label": GLib.Variant("s", "Check for Updates…"),
+                "enabled": GLib.Variant("b", True),
+            },
             _ID_SEP2: {"type": GLib.Variant("s", "separator")},
             _ID_QUIT: {
                 "label": GLib.Variant("s", "Quit retype"),
@@ -480,14 +499,20 @@ class LinuxStatusNotifierTray(BaseTray):
                 child_ids = [
                     _ID_STATUS,
                     _ID_TOGGLE_ENABLED,
+                ]
+                if self._ctrl.open_update_url is not None and st.get("update_available"):
+                    child_ids.append(_ID_UPDATE_AVAILABLE)
+                child_ids.extend([
                     _ID_SEP1,
                     _ID_TYPOS,
                     _ID_HOTKEY_MENU,
-                ]
+                ])
                 if self._ctrl.set_autostart is not None and st.get("autostart_supported"):
                     child_ids.append(_ID_AUTOSTART)
                 if _has_report_settings(self._ctrl):
                     child_ids.append(_ID_REPORT_SETTINGS)
+                if self._ctrl.check_for_updates is not None:
+                    child_ids.append(_ID_CHECK_UPDATES)
                 child_ids.extend([_ID_SEP2, _ID_QUIT])
                 children = [
                     GLib.Variant("(ia{sv}av)", self._build_layout_variant(cid, next_depth, items))
@@ -562,6 +587,10 @@ class LinuxStatusNotifierTray(BaseTray):
             self.refresh()
         elif item_id == _ID_REPORT_SETTINGS and _has_report_settings(self._ctrl):
             self._open_report_dialog_async()
+        elif item_id == _ID_UPDATE_AVAILABLE and self._ctrl.open_update_url is not None:
+            self._ctrl.open_update_url()
+        elif item_id == _ID_CHECK_UPDATES and self._ctrl.check_for_updates is not None:
+            self._ctrl.check_for_updates()
         elif item_id == _ID_QUIT:
             self._ctrl.request_quit()
         elif _ID_HOTKEY_BASE <= item_id < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):
@@ -831,6 +860,19 @@ class MacMenuBarTray(BaseTray):
             else:
                 add_item(_ID_STATUS, "retype — Active", menu, clickable=False)
                 add_item(_ID_TOGGLE_ENABLED, "Pause retype", menu)
+                if self._ctrl.open_update_url is not None:
+                    upd_item = add_item(
+                        _ID_UPDATE_AVAILABLE,
+                        _update_available_label(initial_state),
+                        menu,
+                    )
+                    msg(
+                        upd_item,
+                        b"setHidden:",
+                        not bool(initial_state.get("update_available", False)),
+                        restype=None,
+                        argtypes=(ctypes.c_bool,),
+                    )
                 add_sep(menu)
                 add_item(_ID_TYPOS, "Minor Typo Fixes", menu)
 
@@ -846,6 +888,8 @@ class MacMenuBarTray(BaseTray):
                     add_item(_ID_AUTOSTART, "Start at Login", menu)
                 if _has_report_settings(self._ctrl):
                     add_item(_ID_REPORT_SETTINGS, "Issue Reporting…", menu)
+                if self._ctrl.check_for_updates is not None:
+                    add_item(_ID_CHECK_UPDATES, "Check for Updates…", menu)
 
                 add_sep(menu)
                 add_item(_ID_QUIT, "Quit retype", menu)
@@ -892,6 +936,10 @@ class MacMenuBarTray(BaseTray):
                     self.refresh()
             except Exception as exc:
                 log.debug("macOS Issue Reporting dialog failed: %s", exc)
+        elif tag == _ID_UPDATE_AVAILABLE and self._ctrl.open_update_url is not None:
+            self._ctrl.open_update_url()
+        elif tag == _ID_CHECK_UPDATES and self._ctrl.check_for_updates is not None:
+            self._ctrl.check_for_updates()
         elif tag == _ID_QUIT:
             self._ctrl.request_quit()
         elif _ID_HOTKEY_BASE <= tag < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):
@@ -947,6 +995,22 @@ class MacMenuBarTray(BaseTray):
             restype=None,
             argtypes=(ctypes.c_void_p,),
         )
+        if _ID_UPDATE_AVAILABLE in self._items:
+            upd_avail = bool(st.get("update_available", False))
+            msg(
+                self._items[_ID_UPDATE_AVAILABLE],
+                b"setTitle:",
+                nsstr(_update_available_label(st)),
+                restype=None,
+                argtypes=(ctypes.c_void_p,),
+            )
+            msg(
+                self._items[_ID_UPDATE_AVAILABLE],
+                b"setHidden:",
+                not upd_avail,
+                restype=None,
+                argtypes=(ctypes.c_bool,),
+            )
         if _ID_AUTOSTART in self._items:
             msg(
                 self._items[_ID_AUTOSTART],
@@ -1190,6 +1254,13 @@ class WindowsSystemTray(BaseTray):
                         _ID_TOGGLE_ENABLED,
                         "Pause retype" if enabled else "Resume retype",
                     )
+                    if self._ctrl.open_update_url is not None and st.get("update_available"):
+                        user32.AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            _ID_UPDATE_AVAILABLE,
+                            _update_available_label(st),
+                        )
                     user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                     user32.AppendMenuW(
                         hmenu,
@@ -1216,6 +1287,13 @@ class WindowsSystemTray(BaseTray):
                             MF_STRING,
                             _ID_REPORT_SETTINGS,
                             "Issue Reporting…",
+                        )
+                    if self._ctrl.check_for_updates is not None:
+                        user32.AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            _ID_CHECK_UPDATES,
+                            "Check for Updates…",
                         )
                     user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                     user32.AppendMenuW(hmenu, MF_STRING, _ID_QUIT, "Quit retype")
@@ -1261,6 +1339,10 @@ class WindowsSystemTray(BaseTray):
                                 log.debug("Windows Issue Reporting dialog failed: %s", exc)
 
                         threading.Thread(target=_open_win_dialog, daemon=True).start()
+                    elif cmd == _ID_UPDATE_AVAILABLE and self._ctrl.open_update_url is not None:
+                        self._ctrl.open_update_url()
+                    elif cmd == _ID_CHECK_UPDATES and self._ctrl.check_for_updates is not None:
+                        self._ctrl.check_for_updates()
                     elif cmd == _ID_QUIT:
                         self._ctrl.request_quit()
                     elif _ID_HOTKEY_BASE <= cmd < _ID_HOTKEY_BASE + len(TOGGLE_HOTKEY_OPTIONS):

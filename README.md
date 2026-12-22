@@ -13,7 +13,7 @@
 
 ## Security & Privacy
 
-`retype` is MIT open-source and **makes zero network calls in the daemon** during normal typing (the only network actions are an explicit `retype update`, or an explicit issue report when you press the report hotkey / run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
+`retype` is MIT open-source and **runs 100% offline during normal typing** (the only network actions are an anonymous once-per-24h read-only version check to `retype.uriv.me/version.json` — disable anytime with `retype updates off`, an explicit `retype update`, or an explicit issue report when you press the report hotkey / run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
 
 See **[SECURITY.md](SECURITY.md)** for full details, including honest per-OS password-field behavior.
 
@@ -110,6 +110,7 @@ retype hotkey list        # List keyboard-only toggle key options (or set e.g. `
 retype ignore <word>      # Never auto-switch or typo-fix a specific word
 retype test "akuo ,usv/"  # Dry-run test model scores offline
 retype update             # Pull the latest version from GitHub (use --check to preview; auto-restarts on Linux)
+retype updates off|on     # Disable or re-enable periodic anonymous update notifications
 retype logs               # Follow systemd user service logs (Linux)
 retype restart            # Restart systemd user service (Linux)
 ```

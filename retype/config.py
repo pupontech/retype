@@ -50,10 +50,14 @@ REPORT_HINT_CORRECTION_THRESHOLD = 50
 
 @dataclass
 class UsageState:
-    """Minimal local-only usage state (counts only; never stores typed text)."""
+    """Minimal local-only usage state (counts & update cache; never stores typed text)."""
 
     correction_count: int = 0
     report_hint_shown: bool = False
+    last_update_check_ts: float = 0.0
+    latest_known_version: str = ""
+    latest_download_url: str = ""
+    last_notified_version: str = ""
 
     @classmethod
     def load(cls, path: Path | None = None) -> "UsageState":
@@ -71,7 +75,21 @@ class UsageState:
         except (TypeError, ValueError):
             count = 0
         shown = bool(data.get("report_hint_shown", False))
-        return cls(correction_count=count, report_hint_shown=shown)
+        try:
+            last_check = max(0.0, float(data.get("last_update_check_ts", 0.0)))
+        except (TypeError, ValueError):
+            last_check = 0.0
+        latest_ver = str(data.get("latest_known_version") or "").strip()
+        latest_url = str(data.get("latest_download_url") or "").strip()
+        notified_ver = str(data.get("last_notified_version") or "").strip()
+        return cls(
+            correction_count=count,
+            report_hint_shown=shown,
+            last_update_check_ts=last_check,
+            latest_known_version=latest_ver,
+            latest_download_url=latest_url,
+            last_notified_version=notified_ver,
+        )
 
     def save(self, path: Path | None = None) -> None:
         target = usage_state_path() if path is None else path
@@ -80,6 +98,10 @@ class UsageState:
         payload = {
             "correction_count": int(self.correction_count),
             "report_hint_shown": bool(self.report_hint_shown),
+            "last_update_check_ts": float(self.last_update_check_ts),
+            "latest_known_version": str(self.latest_known_version or "").strip(),
+            "latest_download_url": str(self.latest_download_url or "").strip(),
+            "last_notified_version": str(self.last_notified_version or "").strip(),
         }
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         try:
@@ -139,6 +161,8 @@ class Config:
     reporting_enabled: bool = True
     # Optional custom report submission endpoint (empty = RETYPE_REPORT_URL env var or default endpoint)
     report_endpoint: str = ""
+    # Opt-out: anonymous once-per-24h read-only check for newer Retype releases
+    check_updates: bool = True
     # Legacy flag kept for backwards compatibility with older config.json files
     manual_hotkey_enabled: bool = True
     manual_hotkey_window_ms: int = 380
@@ -176,6 +200,7 @@ class Config:
         cfg.auto_report_toast = bool(cfg.auto_report_toast)
         cfg.reporting_enabled = bool(cfg.reporting_enabled)
         cfg.report_endpoint = str(cfg.report_endpoint or "").strip()
+        cfg.check_updates = bool(cfg.check_updates)
         if not cfg.manual_hotkey_enabled and "toggle_hotkey" not in data:
             cfg.toggle_hotkey = "none"
         return cfg
@@ -197,6 +222,7 @@ class Config:
             "auto_report_toast": bool(self.auto_report_toast),
             "reporting_enabled": bool(self.reporting_enabled),
             "report_endpoint": str(self.report_endpoint or "").strip(),
+            "check_updates": bool(self.check_updates),
             "manual_hotkey_enabled": self.toggle_hotkey != "none",
             "manual_hotkey_window_ms": self.manual_hotkey_window_ms,
             "tray_enabled": self.tray_enabled,

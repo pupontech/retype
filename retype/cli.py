@@ -28,6 +28,7 @@ from .reports import (
     format_report_summary_line,
     load_reports,
 )
+from .update_check import DEFAULT_DOWNLOAD_URL, format_update_cli_hint
 
 
 def _send_ipc(cmd: str) -> Optional[dict]:
@@ -105,6 +106,7 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     hotkey = toggle_hotkey_label(str(resp.get("toggle_hotkey", "double_rshift")))
     report_hk = toggle_hotkey_label(str(resp.get("report_hotkey", "double_rctrl")))
     reporting = "ON" if resp.get("reporting_enabled", True) else "OFF (local-only)"
+    update_check = "ON" if resp.get("check_updates", True) else "OFF"
     auto_report = "ON (arrow-key edits)" if resp.get("auto_report_on_edit", False) else "OFF"
     report_toast = "ON" if resp.get("report_toast", True) else "OFF"
     auto_toast = "ON" if resp.get("auto_report_toast", True) else "OFF"
@@ -116,6 +118,14 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     print(f"Report key:   {report_hk} (toast: {report_toast})")
     print(f"Auto-report:  {auto_report} (toast: {auto_toast})")
     print(f"Reporting:    {reporting}")
+    print(f"Update check: {update_check}")
+    if resp.get("update_available") and resp.get("latest_version"):
+        hint = format_update_cli_hint(
+            str(resp["latest_version"]),
+            current_version=str(resp.get("version") or ""),
+            download_url=str(resp.get("latest_download_url") or DEFAULT_DOWNLOAD_URL),
+        )
+        print(f"Update:       AVAILABLE — {hint}")
     print(f"Typo fixes:   {typos}")
     print(f"Model:        {resp.get('model', 'unknown')}")
     print(f"Keyboards:    {', '.join(resp['keyboards']) or 'none'}")
@@ -599,6 +609,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ign = sub.add_parser("ignore", help="Never auto-switch the given word(s)")
     p_ign.add_argument("words", nargs="+", help="Word(s) to ignore")
 
+    p_upd_chk = sub.add_parser(
+        "updates",
+        help="Enable or disable periodic anonymous update checks (once every 24h)",
+    )
+    p_upd_chk.add_argument("state", choices=["on", "off"], help="Turn periodic update checks on or off")
+
     p_upd = sub.add_parser("update", help="Pull the latest version from GitHub (and restart service on Linux)")
     p_upd.add_argument("--check", action="store_true", help="Check for available updates without modifying files")
     p_upd.add_argument("--no-restart", action="store_true", help="Do not restart the background service after updating")
@@ -653,6 +669,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_reports(args)
     if cmd == "ignore":
         return _cmd_ignore(args)
+    if cmd == "updates":
+        return _cmd_bool_setting(args, "check_updates", "updates", "Periodic update check")
     if cmd == "update":
         return _cmd_update(args)
     if cmd in ("start", "stop", "restart", "logs"):
