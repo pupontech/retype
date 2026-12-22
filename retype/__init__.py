@@ -13,4 +13,4 @@ for _var in (
 ):
     _os.environ.setdefault(_var, "1")
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
