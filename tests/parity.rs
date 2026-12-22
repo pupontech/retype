@@ -232,3 +232,22 @@ fn space_shift_fixes_o_nthe_and_roundtrips_space_keystrokes() {
         .expect("string_to_keystrokes must support spaces in Hebrew multi-word fixes");
     assert_eq!(retype::keycodes::render_keystrokes(&he_replay, Layout::Il), "שלום עולם");
 }
+
+#[test]
+fn fixes_dialy_and_contextual_slve() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let k_dialy = string_to_keystrokes("dialy", Layout::Us).unwrap();
+    let td_d = det
+        .suggest_minor_typo(&k_dialy, Layout::Us, &["running".into()])
+        .expect("Expected 'dialy' -> 'daily'");
+    assert_eq!(td_d.to_text, "daily");
+
+    let k_we = string_to_keystrokes("we", Layout::Us).unwrap();
+    let k_slve = string_to_keystrokes("slve?", Layout::Us).unwrap();
+    let prev_slve: Vec<String> = ["how", "can"].iter().map(|s| s.to_string()).collect();
+    let (td_s, replaces_prev) = det
+        .suggest_context_typo(&k_we, &k_slve, Layout::Us, &prev_slve)
+        .expect("Expected 'how can we slve?' -> 'solve?'");
+    assert!(!replaces_prev);
+    assert_eq!(td_s.to_text, "solve?");
+}

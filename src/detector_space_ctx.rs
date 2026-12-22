@@ -1309,6 +1309,8 @@ fn resolve_oov(
         let lp_split = ctx_lm.score_candidates(prev_words, &[split_a], &[split_b])[0];
         let min_split_gap = if is_pure_dbl {
             5.0
+        } else if is_pure_omit && t_len == 4 && split_z < 4.2 {
+            4.5
         } else if is_pure_omit2 {
             8.5
         } else {
@@ -1467,6 +1469,32 @@ fn resolve_oov(
                     margin,
                 });
             }
+        }
+    }
+
+    // 4-char EN OOV internal single-letter omission into 5-char word when context confirms it
+    // (e.g. `how can we slve?` -> `how can we solve?`, disambiguating `solve` vs `slave`).
+    if layout == Layout::Us
+        && cur_z == 0.0
+        && t_len == 4
+        && w1_len == 5
+        && al1.dl_ops == 1
+        && al1.del_cnt == 1
+        && t_chars[0] == w1_chars[0]
+        && t_chars[3] == w1_chars[4]
+        && z1 >= 4.2
+        && lp1 >= -13.0
+        && gain1 >= 4.2
+        && margin >= 2.5
+    {
+        let dlm4o = lm.mean_log_prob(w1) - lm.mean_log_prob(typed);
+        if dlm4o >= 0.75 {
+            return Some(ContextSuggestion {
+                target: w1.clone(),
+                ctx_lp: lp1,
+                ctx_gain: gain1,
+                margin,
+            });
         }
     }
 

@@ -1182,6 +1182,44 @@ fn suggest_minor_typo_inner(
         }
     }
 
+    if layout == Layout::Us && !is_strong_compound && cur_z == 0.0 && clen >= 5 && !cands_swap.is_empty() {
+        // High-frequency adjacent swap (`z >= 5.0`, `dlm >= 0.25`) even when `dlm < 0.48` or an
+        // opposite-hand substitution rival exists (e.g. `dialy` -> `daily`, where `l`->`r` `diary`
+        // is not a plausible physical slip).
+        if let Some((best, bz, dlm)) = pick_best(
+            &cands_swap,
+            &lower,
+            cur_z,
+            &mut cur_lm_cache,
+            wf,
+            lm,
+            5.0,
+            1.0,
+            3.0,
+            0.25,
+            None,
+        ) {
+            let rival_floor = (bz - 1.0).max(3.5);
+            let has_plausible_rival = cands_rep
+                .iter()
+                .chain(cands_swap.iter())
+                .chain(cands_omit.iter())
+                .any(|c| c != &best && c != &lower && wf.zipf(c) >= rival_floor);
+            if !has_plausible_rival {
+                return make_decision(
+                    layout,
+                    &raw,
+                    lead,
+                    core,
+                    trail,
+                    &best,
+                    "swap",
+                    format!("typo:swap(hi-freq, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
+                );
+            }
+        }
+    }
+
     // Hebrew len >= 8 OOV adjacent-swap tier (e.g. `האיורניה` -> `האירוניה`; protects `רולונטיים` via dlm >= 0.30)
     if layout == Layout::Il && cur_z == 0.0 && clen >= 8 && !is_morph && !cands_swap.is_empty() {
         let picked = pick_best(
