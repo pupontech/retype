@@ -77,6 +77,7 @@ pub struct RetypeDaemon {
     enabled_layouts: Vec<Layout>,
     word_buf: Vec<KeyStroke>,
     buf_poisoned: bool,
+    just_selected_all: bool,
     mid_switched: bool,
     idle_corrected: bool,
     last_key_at: Option<Instant>,
@@ -122,6 +123,7 @@ impl RetypeDaemon {
             enabled_layouts,
             word_buf: Vec::with_capacity(32),
             buf_poisoned: false,
+            just_selected_all: false,
             mid_switched: false,
             idle_corrected: false,
             last_key_at: None,
@@ -548,6 +550,14 @@ impl RetypeDaemon {
             return;
         }
 
+        // Track Ctrl+A so a following Backspace/Delete clears the selection without poisoning the next word
+        if val == 1
+            && code == crate::keycodes::KEY_A
+            && self.held_mods.iter().any(|&m| crate::keycodes::is_ctrl_key(m))
+        {
+            self.just_selected_all = true;
+        }
+
         // Keyboard shortcut auto-switch in Hebrew: Ctrl+c/v/a/w/z or Alt+<letter> -> temporarily switch to US
         if val == 1
             && self.enabled
@@ -597,7 +607,14 @@ impl RetypeDaemon {
                 }
             }
             if self.word_buf.pop().is_none() {
-                self.buf_poisoned = true;
+                if self.just_selected_all {
+                    self.just_selected_all = false;
+                    self.buf_poisoned = false;
+                    self.prev_words.clear();
+                    self.prev_ambig_words.clear();
+                } else {
+                    self.buf_poisoned = true;
+                }
             }
             backend.forward_raw(code, val);
             return;
@@ -733,6 +750,7 @@ impl RetypeDaemon {
         }
 
         if is_printable_key(code) {
+            self.just_selected_all = false;
             self.last_space_at = None;
             if !self.held_shift {
                 self.last_unshifted_sym = Some((code, Instant::now()));
@@ -877,13 +895,15 @@ impl RetypeDaemon {
             vkbd: VirtualKeyboard,
             layout_mgr: GnomeLayoutTracker,
             kb_names: Vec<String>,
+            switch_settle_ms: f64,
         }
         impl PlatformBackend for LinuxBackend {
             fn current_layout(&mut self) -> Layout {
                 self.layout_mgr.current()
             }
             fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool {
-                self.layout_mgr.switch_to(target, &mut self.vkbd, timeout_ms)
+                self.layout_mgr
+                    .switch_to(target, &mut self.vkbd, timeout_ms, self.switch_settle_ms)
             }
             fn forward_raw(&mut self, code: u16, value: i32) {
                 self.vkbd.forward_raw(code, value);
@@ -915,7 +935,12 @@ impl RetypeDaemon {
         let listener = bind_ipc_listener()?;
         let layout_mgr = GnomeLayoutTracker::new();
         let kb_names: Vec<String> = monitor.devices.iter().map(|d| d.name.clone()).collect();
-        let mut backend = LinuxBackend { vkbd, layout_mgr, kb_names };
+        let mut backend = LinuxBackend {
+            vkbd,
+            layout_mgr,
+            kb_names,
+            switch_settle_ms: self.config.switch_settle_ms,
+        };
         self.start_update_checker();
 
         // Start native Linux StatusNotifierItem tray icon
