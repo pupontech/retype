@@ -141,12 +141,13 @@ impl VirtualKeyboard {
         self.emit(EV_SYN, SYN_REPORT, 0);
     }
 
-    pub fn release_all_held(&mut self) {
+    pub fn release_all_held(&mut self) -> Vec<u16> {
         let codes: Vec<u16> = self.held_keys.drain().collect();
-        for code in codes {
+        for &code in &codes {
             self.emit(EV_KEY, code, 0);
             self.emit(EV_SYN, SYN_REPORT, 0);
         }
+        codes
     }
 
     pub fn tap(&mut self, code: u16) {

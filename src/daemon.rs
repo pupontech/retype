@@ -45,6 +45,7 @@ trait PlatformBackend {
     fn current_layout(&mut self) -> Layout;
     fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool;
     fn forward_raw(&mut self, code: u16, value: i32);
+    fn release_all_held(&mut self) -> Vec<u16>;
     fn send_backspaces(&mut self, count: usize);
     fn send_keystrokes(&mut self, keys: &[KeyStroke]);
     fn notify(&self, title: &str, message: &str);
@@ -313,6 +314,7 @@ impl RetypeDaemon {
                 .map(|(pk, _)| pk.len() + 1)
                 .sum::<usize>()
                 + keys.len();
+            let _ = backend.release_all_held();
             thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
             backend.send_backspaces(total_bs);
             backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
@@ -346,6 +348,7 @@ impl RetypeDaemon {
                 if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                     if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                         let old_len = self.word_buf.len();
+                        let _ = backend.release_all_held();
                         thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
                         backend.send_backspaces(old_len);
                         backend.send_keystrokes(&new_keys);
@@ -652,6 +655,13 @@ impl RetypeDaemon {
                         .map(|(pk, _)| pk.len() + 1)
                         .sum::<usize>()
                         + keys.len();
+                    // Release all held keys (fast-typing rollover!) so uinput doesn't ignore
+                    // re-pressing a key that is still physically held down (e.g. 'yes' -> 'ye').
+                    let released = backend.release_all_held();
+                    let held_mods: Vec<u16> = released
+                        .into_iter()
+                        .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                        .collect();
                     thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
                     backend.send_backspaces(total_bs);
                     backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
@@ -660,6 +670,12 @@ impl RetypeDaemon {
                         backend.send_keystrokes(&[*pt]);
                     }
                     backend.send_keystrokes(&keys);
+                    for &mc in &held_mods {
+                        backend.forward_raw(mc, 1);
+                    }
+                    if !held_mods.is_empty() {
+                        thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                    }
                     backend.forward_raw(trigger_ks.code, 1);
                     self.record_switch(
                         dec.from_layout,
@@ -693,9 +709,20 @@ impl RetypeDaemon {
                         if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                             if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                                 let old_len = self.word_buf.len();
+                                let released = backend.release_all_held();
+                                let held_mods: Vec<u16> = released
+                                    .into_iter()
+                                    .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                    .collect();
                                 thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
                                 backend.send_backspaces(old_len);
                                 backend.send_keystrokes(&new_keys);
+                                for &mc in &held_mods {
+                                    backend.forward_raw(mc, 1);
+                                }
+                                if !held_mods.is_empty() {
+                                    thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                }
                                 backend.forward_raw(trigger_ks.code, 1);
                                 self.record_switch(
                                     cur_layout,
@@ -777,6 +804,7 @@ impl RetypeDaemon {
                             .map(|(pk, _)| pk.len() + 1)
                             .sum::<usize>()
                             + keys.len();
+                        let _ = backend.release_all_held();
                         thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
                         backend.send_backspaces(total_bs);
                         backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
@@ -907,6 +935,9 @@ impl RetypeDaemon {
             }
             fn forward_raw(&mut self, code: u16, value: i32) {
                 self.vkbd.forward_raw(code, value);
+            }
+            fn release_all_held(&mut self) -> Vec<u16> {
+                self.vkbd.release_all_held()
             }
             fn send_backspaces(&mut self, count: usize) {
                 self.vkbd.send_backspaces(count);
@@ -1092,6 +1123,9 @@ impl RetypeDaemon {
             fn forward_raw(&mut self, _code: u16, _value: i32) {
                 // Passive CGEventTap forwards natively unless grabbed
             }
+            fn release_all_held(&mut self) -> Vec<u16> {
+                Vec::new()
+            }
             fn send_backspaces(&mut self, count: usize) {
                 self.vkbd.send_backspaces(count);
             }
@@ -1148,6 +1182,9 @@ impl RetypeDaemon {
             }
             fn forward_raw(&mut self, _code: u16, _value: i32) {
                 // WH_KEYBOARD_LL forwards natively
+            }
+            fn release_all_held(&mut self) -> Vec<u16> {
+                Vec::new()
             }
             fn send_backspaces(&mut self, count: usize) {
                 self.vkbd.send_backspaces(count);
