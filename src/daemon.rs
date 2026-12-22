@@ -306,10 +306,11 @@ impl RetypeDaemon {
         self.idle_corrected = true;
         let cur_layout = backend.current_layout();
 
-        if let Some(dec) = self
-            .detector
-            .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
-        {
+        if self.word_buf.len() >= 3 && !self.detector.is_common_prefix(&self.word_buf, cur_layout) {
+            if let Some(dec) = self
+                .detector
+                .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
+            {
             let keys = self.word_buf.clone();
             let back_prefix = self.collect_back_correctable_prefix(cur_layout, dec.to_layout);
             let total_bs: usize = back_prefix
@@ -343,6 +344,7 @@ impl RetypeDaemon {
                 dec.to_text
             );
             return;
+            }
         }
 
         if self.config.minor_typo_correction {
