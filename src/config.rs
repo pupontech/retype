@@ -89,6 +89,7 @@ pub struct Config {
     pub report_hotkey: String,
     pub auto_report_on_edit: bool,
     pub report_toast: bool,
+    pub correction_toast: bool,
     pub reporting_enabled: bool,
     pub report_endpoint: String,
     pub check_updates: bool,
@@ -114,6 +115,7 @@ impl Default for Config {
             report_hotkey: "double_rctrl".to_string(),
             auto_report_on_edit: false,
             report_toast: true,
+            correction_toast: true,
             reporting_enabled: true,
             report_endpoint: String::new(),
             check_updates: true,
@@ -128,6 +130,43 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The dashboard can also edit these preferences while the daemon is offline.
+    pub fn apply_setting(&mut self, command: &str) -> bool {
+        let (cmd, arg) = command.split_once(' ').unwrap_or((command, ""));
+        match cmd {
+            "toggle" => self.enabled = !self.enabled,
+            "pause" => self.enabled = false,
+            "resume" => self.enabled = true,
+            "hotkey" | "report_hotkey" => {
+                if !crate::tray::TOGGLE_HOTKEY_OPTIONS
+                    .iter()
+                    .any(|(key, _)| *key == arg)
+                {
+                    return false;
+                }
+                if cmd == "hotkey" {
+                    self.toggle_hotkey = arg.into();
+                } else {
+                    self.report_hotkey = arg.into();
+                }
+            }
+            _ => {
+                let value = match arg {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return false,
+                };
+                match cmd {
+                    "typos" => self.minor_typo_correction = value,
+                    "correction_toast" => self.correction_toast = value,
+                    "updates" => self.check_updates = value,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     pub fn load() -> Self {
         let path = config_dir().join("config.json");
         match fs::read_to_string(&path) {
@@ -152,6 +191,8 @@ impl Config {
 #[serde(default)]
 pub struct UsageState {
     pub correction_count: u64,
+    pub typo_count: u64,
+    pub layout_count: u64,
     pub report_hint_shown: bool,
     pub last_update_check_ts: f64,
     pub latest_known_version: String,
@@ -207,6 +248,9 @@ pub fn add_ignore_word(word: &str) -> io::Result<()> {
     existing.insert(w.clone());
     let path = config_dir().join("ignore.txt");
     use std::io::Write;
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     writeln!(f, "{w}")
 }
