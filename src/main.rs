@@ -1,3 +1,4 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 //! CLI entrypoint for the Rust `retype` binary.
 
 mod gui;
@@ -240,9 +241,63 @@ fn cmd_systemd(action: &str) -> ExitCode {
     }
 }
 
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
+fn attach_parent_console() {}
+
+fn run_daemon() -> ExitCode {
+    let cfg = Config::load();
+    match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ui(popup: bool) -> ExitCode {
+    match gui::run(popup) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Cannot open Retype: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            return if send_ipc("status").is_some() {
+                run_ui(false)
+            } else {
+                run_daemon()
+            };
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            print_help();
+            return ExitCode::SUCCESS;
+        }
+    }
+    let is_gui_or_daemon = matches!(args[0].as_str(), "ui" | "gui" | "run");
+    if !is_gui_or_daemon {
+        attach_parent_console();
+    }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return ExitCode::SUCCESS;
     }
@@ -251,23 +306,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match args[0].as_str() {
-        "ui" | "gui" => match gui::run(args.get(1).is_some_and(|arg| arg == "--popup")) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("Cannot open Retype: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        "run" => {
-            let cfg = Config::load();
-            match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        "ui" | "gui" => run_ui(args.get(1).is_some_and(|arg| arg == "--popup")),
+        "run" => run_daemon(),
         "test" => cmd_test(&args[1..]),
         "bench" => cmd_bench(),
         "status" => cmd_status(),
