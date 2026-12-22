@@ -238,18 +238,7 @@ fn cmd_systemd(action: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        // No-args desktop launch: run daemon directly
-        let cfg = Config::load();
-        return match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return ExitCode::SUCCESS;
     }
