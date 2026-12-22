@@ -189,3 +189,27 @@ fn context_lookahead_replaces_prev_returns_both_words_once() {
     assert!(replaces_prev);
     assert_eq!(td.to_text, "are you");
 }
+
+#[test]
+fn silent_e_ing_orthographic_fixes_and_guards() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    for (bad, good) in [
+        ("updateing", "updating"),
+        ("makeing", "making"),
+        ("useing", "using"),
+        ("createing", "creating"),
+    ] {
+        let ks = string_to_keystrokes(bad, Layout::Us).unwrap();
+        let td = det
+            .suggest_minor_typo(&ks, Layout::Us, &[])
+            .unwrap_or_else(|| panic!("Expected {bad} -> {good}"));
+        assert_eq!(td.to_text, good);
+    }
+    for real in ["being", "seeing", "agreeing", "freeing", "queueing"] {
+        let ks = string_to_keystrokes(real, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not touch real -eing word: {real}"
+        );
+    }
+}

@@ -1858,6 +1858,41 @@ fn suggest_minor_typo_inner(
         }
     }
 
+    // Silent-e + `-ing` retention (`updateing` -> `updating`, `makeing` -> `making`, `useing` -> `using`).
+    // `cur_z < 2.2 && (bz - cur_z) >= 2.8` catches web-noise typos like `makeing` while protecting real
+    // `-eing` words (`being`, `seeing`, `agreeing`, `freeing`, `queueing`).
+    if layout == Layout::Us
+        && !is_title
+        && cur_z < 2.2
+        && clen >= 6
+        && lower.ends_with("eing")
+    {
+        let stem_e = &lower[..lower.len() - 3];
+        let cand = format!("{}ing", &lower[..lower.len() - 4]);
+        let bz = wf.zipf(&cand);
+        if wf.zipf(stem_e) >= 3.5
+            && bz >= 3.5
+            && (bz - cur_z) >= 2.8
+            && !has_dl1_rival(
+                &chars, &lower, &cand, (bz - 1.0).max(2.5), &cands_rep, &cands_swap, &cands_omit,
+                layout, wf,
+            )
+        {
+            let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
+            let dlm = lm.mean_log_prob(&cand) - cur_lm;
+            return make_decision(
+                layout,
+                &raw,
+                lead,
+                core,
+                trail,
+                &cand,
+                "spell",
+                format!("typo:spell(silent-e-ing, z:{cur_z:.1}->{bz:.1}, Δlm:{dlm:+.2})"),
+            );
+        }
+    }
+
     // Lowercase 5-char internal single-char insertion into ultra-high-freq 4-char word (`whajt` -> `what`)
     if layout == Layout::Us && !is_title && clen == 5 && cur_z < 2.6 && !is_morph {
         let mut cands_ins5: FxHashSet<String> = FxHashSet::default();
