@@ -53,7 +53,7 @@ fn run_popup() -> Result {
             let ctx = cc.egui_ctx.clone();
             install_fonts(&ctx);
             #[cfg(windows)]
-            let hwnd = {
+            {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
                 if let RawWindowHandle::Win32(hwnd) = cc.window_handle()?.as_raw() {
@@ -67,11 +67,8 @@ fn run_popup() -> Result {
                             style | WS_EX_NOACTIVATE as i32 | WS_EX_TOOLWINDOW as i32,
                         );
                     }
-                    hwnd.hwnd.get()
-                } else {
-                    unreachable!()
                 }
-            };
+            }
             let (tx, events) = mpsc::channel();
             std::thread::spawn(move || {
                 for line in io::stdin()
@@ -83,19 +80,8 @@ fn run_popup() -> Result {
                         if tx.send(event).is_err() {
                             break;
                         }
-                        // Hidden Win32 windows do not dispatch repaint requests.
-                        #[cfg(windows)]
-                        unsafe {
-                            use windows_sys::Win32::UI::WindowsAndMessaging::*;
-                            ShowWindowAsync(hwnd as _, SW_SHOWNOACTIVATE);
-                        }
                         ctx.request_repaint();
                     }
-                }
-                #[cfg(windows)]
-                unsafe {
-                    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-                    PostMessageW(hwnd as _, WM_CLOSE, 0, 0);
                 }
                 drop(tx);
                 ctx.request_repaint();
@@ -132,10 +118,10 @@ impl eframe::App for Toast {
         }
         let remaining = self.until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            // Windows never paints a hidden window, so one pending repaint would keep eframe's
+            // event loop polling at full speed. Exit; `Publisher` starts a new process next time.
             #[cfg(windows)]
-            if self.visible {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
             self.visible = false;
             return;
         }
@@ -297,8 +283,14 @@ impl Dashboard {
                 (
                     "enabled",
                     "Automatic correction",
-                    "Fix wrong-layout words as you type.",
+                    "Turn every fix on or off.",
                     &mut cfg.enabled,
+                ),
+                (
+                    "switching",
+                    "Hebrew / English switching",
+                    "Fix words typed in the wrong layout and switch the keyboard.",
+                    &mut cfg.layout_switching,
                 ),
                 (
                     "typos",

@@ -115,6 +115,7 @@ Pulls the latest commits and rebuilds; restart your running `retype.exe run` pro
 retype ui                 # Dashboard, settings and recent corrections
 retype status             # Live daemon status, layout and counts
 retype toggle             # Pause or resume auto-switching
+retype switching off|on   # Turn automatic Hebrew/English layout switching off or on
 retype typos off|on       # Opt out of (or re-enable) minor single-char typo fixes
 retype hotkey list        # List keyboard-only toggle key options (or set e.g. `retype hotkey double_lshift`)
 retype ignore <word>      # Never auto-switch or typo-fix a specific word
@@ -124,6 +125,8 @@ retype updates off|on     # Disable or re-enable periodic anonymous update notif
 retype logs               # Follow systemd user service logs (Linux)
 retype restart            # Restart systemd user service (Linux)
 ```
+
+On Windows, Retype ignores keys injected by other software, so text expanders and password managers are never "corrected". If you type through a remote-desktop tool or on-screen keyboard, set `"accept_injected_keys": true` in `%APPDATA%\retype\config.json` and restart Retype.
 
 ## Development & Tests
 
