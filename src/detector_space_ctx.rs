@@ -148,7 +148,7 @@ const EN_TOP2_FUNCS: &[&str] = &[
     "up", "if", "no", "do", "go", "me", "us",
 ];
 
-fn lookup_en_common_misspelling(word: &str) -> Option<&'static str> {
+pub(crate) fn lookup_en_common_misspelling(word: &str) -> Option<&'static str> {
     Some(match word {
         "aafaik" => "afaik",
         "aasap" => "asap",

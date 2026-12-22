@@ -8,6 +8,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::detector::{LanguageDetector, TypoDecision};
+use crate::detector_space_ctx::lookup_en_common_misspelling;
 use crate::keyboard_align::{alphabet_chars, key_distance};
 use crate::keycodes::{render_keystrokes, KeyStroke, Layout};
 use crate::neural_lm::NeuralCharLM;
@@ -809,6 +810,24 @@ fn suggest_minor_typo_inner(
 
     let cur_z = wf.zipf(&lower);
     let mut cur_lm_cache: Option<f32> = None;
+
+    // Classic English misspellings (`definately` -> `definitely`, `recieve` -> `receive`)
+    if layout == Layout::Us && !(is_title && lower == "ture") {
+        if let Some(best) = lookup_en_common_misspelling(&lower) {
+            let bz = wf.zipf(best);
+            let dlm = lm.mean_log_prob(best) - lm.mean_log_prob(&lower);
+            return make_decision(
+                layout,
+                &raw,
+                lead,
+                core,
+                trail,
+                best,
+                "spell",
+                format!("typo:spell(z:{cur_z:.1}->{bz:.1}, Δlm:{dlm:+.2})"),
+            );
+        }
+    }
 
     // 3-char English typos: swaps (`teh`->`the`, `cna`->`can`), omitted double (`lok`->`look`),
     // trailing adjacent graze (`myt`->`my`), internal adjacent graze (`mty`->`my`).

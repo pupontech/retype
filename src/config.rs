@@ -80,9 +80,12 @@ pub fn models_dir() -> PathBuf {
 pub struct Config {
     pub enabled: bool,
     pub layouts: Vec<String>,
+    /// Replace words typed in the wrong keyboard layout and switch the OS layout.
+    pub layout_switching: bool,
     pub min_word_length: usize,
     pub mid_word_switch: bool,
     pub idle_correction_ms: u64,
+    /// Linux and macOS only.
     pub switch_on_shortcut: bool,
     pub minor_typo_correction: bool,
     pub toggle_hotkey: String,
@@ -98,6 +101,8 @@ pub struct Config {
     pub pre_delete_settle_ms: f64,
     pub switch_settle_ms: f64,
     pub switch_timeout_ms: f64,
+    /// Windows: also treat keys injected by other software as typing. Read at daemon start.
+    pub accept_injected_keys: bool,
     pub verbose: bool,
 }
 
@@ -106,6 +111,7 @@ impl Default for Config {
         Self {
             enabled: true,
             layouts: vec!["us".to_string(), "il".to_string()],
+            layout_switching: true,
             min_word_length: 2,
             mid_word_switch: true,
             idle_correction_ms: 350,
@@ -124,6 +130,7 @@ impl Default for Config {
             pre_delete_settle_ms: 12.0,
             switch_settle_ms: 25.0,
             switch_timeout_ms: 300.0,
+            accept_injected_keys: false,
             verbose: false,
         }
     }
@@ -157,6 +164,7 @@ impl Config {
                     _ => return false,
                 };
                 match cmd {
+                    "switching" => self.layout_switching = value,
                     "typos" => self.minor_typo_correction = value,
                     "correction_toast" => self.correction_toast = value,
                     "updates" => self.check_updates = value,
@@ -253,4 +261,21 @@ pub fn add_ignore_word(word: &str) -> io::Result<()> {
         .append(true)
         .open(path)?;
     writeln!(f, "{w}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_switching_toggles_without_touching_typo_fixes() {
+        // Configs saved before this setting existed keep switching on.
+        let mut cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.layout_switching && !cfg.accept_injected_keys);
+        assert!(cfg.apply_setting("switching off"));
+        assert!(!cfg.layout_switching && cfg.minor_typo_correction && cfg.enabled);
+        assert!(cfg.apply_setting("switching on"));
+        assert!(cfg.layout_switching);
+        assert!(!cfg.apply_setting("switching maybe"));
+    }
 }

@@ -16,6 +16,7 @@ impl RetypeDaemon {
         let latest = &usage.latest_known_version;
         TrayState {
             enabled: self.enabled,
+            layout_switching: self.config.layout_switching,
             minor_typo_correction: self.config.minor_typo_correction,
             toggle_hotkey: self.config.toggle_hotkey.clone(),
             layout: layout.as_str().to_uppercase(),
@@ -32,6 +33,7 @@ impl Desktop {
         let state = Arc::new(Mutex::new(daemon.tray_state(layout)));
         let snapshot = state.clone();
         let (toggle, actions) = mpsc::channel();
+        let switching = toggle.clone();
         let typos = toggle.clone();
         let hotkey = toggle.clone();
         let quit = toggle.clone();
@@ -42,6 +44,9 @@ impl Desktop {
             get_state: Arc::new(move || snapshot.lock().unwrap().clone()),
             set_enabled: Arc::new(move |v| {
                 let _ = toggle.send(if v { "resume" } else { "pause" }.into());
+            }),
+            set_layout_switching: Arc::new(move |v| {
+                let _ = switching.send(if v { "switching on" } else { "switching off" }.into());
             }),
             set_minor_typo_correction: Arc::new(move |v| {
                 let _ = typos.send(if v { "typos on" } else { "typos off" }.into());

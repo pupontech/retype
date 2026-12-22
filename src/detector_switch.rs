@@ -30,7 +30,7 @@ pub struct CandidateScore {
     pub total: f32,
 }
 
-struct PrefixIndex {
+pub(crate) struct PrefixIndex {
     prefs: FxHashSet<String>,
     common_prefs: FxHashSet<String>,
     deep_words: Vec<String>,
@@ -94,7 +94,8 @@ fn build_prefix_index(wf: &WordFreqTable, layout: Layout) -> PrefixIndex {
     }
 }
 
-fn prefix_index(wf: &WordFreqTable, layout: Layout) -> &'static PrefixIndex {
+/// Built on first use; [`LanguageDetector::load`] does that at startup.
+pub(crate) fn prefix_index(wf: &WordFreqTable, layout: Layout) -> &'static PrefixIndex {
     match layout {
         Layout::Us => PREFIX_INDEX_US.get_or_init(|| build_prefix_index(wf, Layout::Us)),
         Layout::Il => PREFIX_INDEX_IL.get_or_init(|| build_prefix_index(wf, Layout::Il)),

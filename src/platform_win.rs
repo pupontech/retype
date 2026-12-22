@@ -2,24 +2,51 @@
 //! (`user32` / `kernel32`, zero extra crates).
 //!
 //! - Global input monitor: `SetWindowsHookExW(WH_KEYBOARD_LL)` on a background
-//!   message-loop thread, ignoring injected events (`LLKHF_INJECTED`), plus
-//!   polled mouse buttons via `GetAsyncKeyState`.
+//!   message-loop thread, plus polled mouse buttons via `GetAsyncKeyState`.
+//!   Passive except while a correction is being sent, when it holds new typing
+//!   back and re-sends it afterwards ([`HookState`]).
 //! - Active layout & switching: `GetKeyboardLayout` + `PostMessageW(WM_INPUTLANGCHANGEREQUEST)`
 //!   targeting the exact HKL directly (no Alt+Shift / Win+Space conflicts).
 //! - Key injection: `SendInput` with `INPUT_KEYBOARD` / VK codes.
 //! - Single-instance guard: `CreateMutexW` (`Local\RetypeSingleInstanceMutex`).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::keycodes::*;
 
-/// Build the exact ordered `(vk, is_key_up)` sequence for a non-interleavable
-/// Windows `SendInput` batch: `backspaces` taps of `VK_BACK`, followed by `keys`
-/// with minimal `VK_LSHIFT` press/release transitions.
-pub fn build_replace_batch_vks(backspaces: usize, keys: &[KeyStroke]) -> Option<Vec<(u16, bool)>> {
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+/// Unicode text injected with `KEYEVENTF_UNICODE`; not a physical key.
+const VK_PACKET: u16 = 0xE7;
+
+/// `dwExtraInfo` on keys Retype types itself: the hook always ignores them.
+pub const OWN_KEY: usize = 0x5254_5950;
+/// `dwExtraInfo` on the user's own keys when Retype re-sends them: still typing.
+pub const REPLAYED_KEY: usize = 0x5254_5951;
+
+/// Hard limit on holding typing back, enforced by the hook itself.
+pub const MAX_HOLD: Duration = Duration::from_millis(1000);
+
+/// Build the exact ordered `(key, dwExtraInfo)` sequence for a non-interleavable Windows
+/// `SendInput` batch: `backspaces` taps of `VK_BACK`, `keys` with minimal `VK_LSHIFT`
+/// press/release transitions, then `pending` re-sent as the user's own typing.
+///
+/// `shifts_down` are the Shift keys the user is holding now. They are lifted first so they don't
+/// alter `keys`, then put back the way they were when the first `pending` key was typed.
+pub fn build_replace_batch(
+    backspaces: usize,
+    keys: &[KeyStroke],
+    pending: &[WinKeyEvent],
+    shifts_down: &[u16],
+) -> Option<Vec<(RawKey, usize)>> {
+    let replayed = pending
+        .iter()
+        .map(|ev| Some(RawKey::new(evdev_to_vk(ev.code)?, ev.value == 0)))
+        .collect::<Option<Vec<_>>>()?;
     let bs_vk = evdev_to_vk(KEY_BACKSPACE)?;
-    let lshift_vk = evdev_to_vk(KEY_LEFTSHIFT)?;
-    let mut seq = Vec::with_capacity(backspaces * 2 + keys.len() * 3 + 1);
+    let mut seq = Vec::with_capacity(backspaces * 2 + keys.len() * 4 + pending.len() + 4);
+    seq.extend(shifts_down.iter().map(|&vk| (vk, true)));
     for _ in 0..backspaces {
         seq.push((bs_vk, false));
         seq.push((bs_vk, true));
@@ -28,28 +55,148 @@ pub fn build_replace_batch_vks(backspaces: usize, keys: &[KeyStroke]) -> Option<
     for ks in keys {
         let vk = evdev_to_vk(ks.code)?;
         if shifted != ks.shift {
-            seq.push((lshift_vk, shifted));
+            seq.push((VK_LSHIFT, shifted));
             shifted = ks.shift;
         }
         seq.push((vk, false));
         seq.push((vk, true));
     }
     if shifted {
-        seq.push((lshift_vk, true));
+        seq.push((VK_LSHIFT, true));
     }
-    Some(seq)
+    for vk in [VK_LSHIFT, VK_RSHIFT] {
+        // A Shift that `pending` releases was down before it; one that it presses was up.
+        let first = replayed.iter().find(|k| k.vk == vk);
+        if first.map_or(shifts_down.contains(&vk), |k| k.up) {
+            seq.push((vk, false));
+        }
+    }
+    let own = seq.into_iter().map(|(vk, up)| (RawKey::new(vk, up), OWN_KEY));
+    Some(own.chain(replayed.into_iter().map(|key| (key, REPLAYED_KEY))).collect())
+}
+
+/// One key transition with everything needed to re-send it unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawKey {
+    pub vk: u16,
+    pub scan: u16,
+    pub extended: bool,
+    pub up: bool,
+}
+
+impl RawKey {
+    pub fn new(vk: u16, up: bool) -> Self {
+        // Windows reports right Shift as an extended key.
+        Self { vk, scan: 0, extended: vk == VK_RSHIFT, up }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Typing,
+    Replayed,
+    Ignored,
+}
+
+/// Where a hooked key came from. Other software's injected keys are ignored by default:
+/// text expanders and password managers type text that must never be "corrected".
+pub fn key_source(vk: u16, injected: bool, extra_info: usize, accept_injected: bool) -> KeySource {
+    match extra_info {
+        OWN_KEY => KeySource::Ignored,
+        REPLAYED_KEY => KeySource::Replayed,
+        _ if injected && (!accept_injected || vk == VK_PACKET) => KeySource::Ignored,
+        _ => KeySource::Typing,
+    }
+}
+
+/// Everything the keyboard hook decides, kept free of Win32 calls so it can be tested.
+///
+/// A key is either passed to the app and queued for the daemon, or held back from both.
+/// Held keys are re-sent when the hold ends and come back as [`KeySource::Replayed`].
+pub struct HookState {
+    queue: VecDeque<WinKeyEvent>,
+    held: Vec<RawKey>,
+    /// Taken from `held` and being re-sent, so possibly not in the app yet.
+    replaying: Vec<RawKey>,
+    hold_until: Option<Instant>,
+}
+
+impl HookState {
+    pub fn new() -> Self {
+        // Sized so the hook callback doesn't allocate during a hold.
+        Self {
+            queue: VecDeque::with_capacity(128),
+            held: Vec::with_capacity(128),
+            replaying: Vec::with_capacity(128),
+            hold_until: None,
+        }
+    }
+
+    /// Returns true when the hook must swallow the key.
+    pub fn on_key(&mut self, key: RawKey, source: KeySource, now: Instant) -> bool {
+        match source {
+            KeySource::Ignored => return false,
+            KeySource::Typing if self.must_wait(key, now) => {
+                self.held.push(key);
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(code) = vk_to_evdev(key.vk) {
+            self.queue.push_back(WinKeyEvent { code, value: i32::from(!key.up) });
+        }
+        false
+    }
+
+    fn must_wait(&self, key: RawKey, now: Instant) -> bool {
+        if !key.up {
+            return self.is_holding(now);
+        }
+        // A key-up follows its key-down: passed through if the app got the key-down, held if
+        // that is still waiting (even past the time limit, or the key would stick).
+        // Shift is always held, because the correction lifts and restores a held Shift and
+        // the letters waiting behind it still need it.
+        let last = self.replaying.iter().chain(&self.held).rev().find(|k| k.vk == key.vk);
+        last.is_some_and(|k| !k.up)
+            || (self.is_holding(now) && matches!(key.vk, VK_LSHIFT | VK_RSHIFT))
+    }
+
+    pub fn is_holding(&self, now: Instant) -> bool {
+        self.hold_until.is_some_and(|until| now < until)
+    }
+
+    /// Start holding. Returns the keys the app already has but the daemon hasn't processed.
+    pub fn begin_hold(&mut self, now: Instant) -> Vec<WinKeyEvent> {
+        self.hold_until = Some(now + MAX_HOLD);
+        self.queue.iter().copied().collect()
+    }
+
+    /// The next keys to re-send. Call until empty: keys typed meanwhile are still held, so they
+    /// can't overtake, and the hold ends in the same step that finds nothing left to send.
+    pub fn next_replay(&mut self) -> &[RawKey] {
+        self.replaying.clear();
+        std::mem::swap(&mut self.held, &mut self.replaying);
+        if self.replaying.is_empty() {
+            self.hold_until = None;
+        }
+        &self.replaying
+    }
+}
+
+impl Default for HookState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Named Win32 mutex used to enforce a single desktop Retype instance on Windows.
 pub const WINDOWS_SINGLE_INSTANCE_MUTEX: &str = r"Local\RetypeSingleInstanceMutex";
 
 /// Platform-normalized key / pointer event produced by [`WindowsInputMonitor`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinKeyEvent {
     pub code: u16,
     pub value: i32, // 0 = up, 1 = down
-    pub is_pointer: bool,
-    pub timestamp: Instant,
 }
 
 /// Map a Linux evdev keycode to a Windows Virtual-Key (VK) code.
@@ -228,12 +375,11 @@ pub fn hkl_to_layout(hkl: usize) -> Option<Layout> {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
-    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::thread;
 
     type HWND = *mut c_void;
@@ -257,9 +403,12 @@ mod imp {
     const WM_SYSKEYDOWN: WPARAM = 0x0104;
     const WM_SYSKEYUP: WPARAM = 0x0105;
     const WM_QUIT: UINT = 0x0012;
+    const WM_TIMER: UINT = 0x0113;
     const WM_INPUTLANGCHANGEREQUEST: UINT = 0x0050;
+    const LLKHF_EXTENDED: DWORD = 0x01;
     const LLKHF_INJECTED: DWORD = 0x10;
     const INPUT_KEYBOARD: DWORD = 1;
+    const KEYEVENTF_EXTENDEDKEY: DWORD = 0x0001;
     const KEYEVENTF_KEYUP: DWORD = 0x0002;
     const ERROR_ALREADY_EXISTS: DWORD = 183;
 
@@ -361,6 +510,8 @@ mod imp {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> BOOL;
+        fn SetTimer(hwnd: HWND, id: usize, elapse_ms: UINT, timer_proc: *const c_void) -> usize;
+        fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
         fn GetKeyState(n_virt_key: i32) -> SHORT;
         fn GetAsyncKeyState(v_key: i32) -> SHORT;
         fn SendInput(c_inputs: UINT, p_inputs: *const INPUT, cb_size: i32) -> UINT;
@@ -526,13 +677,93 @@ mod imp {
     }
 
     struct HookShared {
-        queue: Mutex<VecDeque<WinKeyEvent>>,
+        state: Mutex<HookState>,
         cv: Condvar,
         hook: AtomicPtr<c_void>,
+        accept_injected: bool,
+        /// Keeps the daemon and the hook's time limit from re-sending keys at the same time.
+        replay: Mutex<()>,
+    }
+
+    impl HookShared {
+        fn state(&self) -> MutexGuard<'_, HookState> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Re-send held keys and end the hold. `SendInput` calls the hook before it returns,
+        /// so the state lock must not be held across it.
+        fn replay_held(&self) {
+            let Ok(_replay) = self.replay.try_lock() else {
+                return;
+            };
+            loop {
+                let inputs: Vec<INPUT> = self
+                    .state()
+                    .next_replay()
+                    .iter()
+                    .map(|&key| key_input(key, REPLAYED_KEY))
+                    .collect();
+                if inputs.is_empty() {
+                    return;
+                }
+                send_inputs(&inputs);
+            }
+        }
+    }
+
+    fn key_input(key: RawKey, extra_info: usize) -> INPUT {
+        INPUT {
+            input_type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    w_vk: key.vk,
+                    w_scan: key.scan,
+                    dw_flags: if key.up { KEYEVENTF_KEYUP } else { 0 }
+                        | if key.extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
+                    time: 0,
+                    dw_extra_info: extra_info,
+                },
+            },
+        }
+    }
+
+    fn send_inputs(inputs: &[INPUT]) -> bool {
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as UINT,
+                inputs.as_ptr(),
+                mem::size_of::<INPUT>() as i32,
+            )
+        };
+        sent as usize == inputs.len()
     }
 
     // Active low-level keyboard hook target (Win32 WH_KEYBOARD_LL has no user_data parameter).
     static ACTIVE_HOOK: Mutex<Option<Arc<HookShared>>> = Mutex::new(None);
+
+    /// Returns true when the key must be swallowed.
+    fn hooked_key(shared: &HookShared, kb: &KBDLLHOOKSTRUCT, up: bool) -> bool {
+        let key = RawKey {
+            vk: kb.vk_code as u16,
+            scan: kb.scan_code as u16,
+            extended: kb.flags & LLKHF_EXTENDED != 0,
+            up,
+        };
+        let injected = kb.flags & LLKHF_INJECTED != 0;
+        let source = key_source(key.vk, injected, kb.dw_extra_info, shared.accept_injected);
+        let now = Instant::now();
+        let mut state = shared.state();
+        let swallow = state.on_key(key, source, now);
+        if swallow && state.held.len() == 1 {
+            // Make sure the key comes back even if nobody ends the hold.
+            let left = state.hold_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+            drop(state);
+            unsafe { SetTimer(ptr::null_mut(), 0, left.as_millis() as UINT + 20, ptr::null()) };
+        } else if !swallow {
+            shared.cv.notify_one();
+        }
+        swallow
+    }
 
     unsafe extern "system" fn low_level_kbd_proc(
         n_code: i32,
@@ -543,27 +774,14 @@ mod imp {
         if let Ok(guard) = ACTIVE_HOOK.lock() {
             if let Some(ref shared) = *guard {
                 hhook = shared.hook.load(Ordering::Acquire);
-                if n_code >= 0 && l_param != 0 {
-                    let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
-                    if (kb.flags & LLKHF_INJECTED) == 0 {
-                        if let Some(code) = vk_to_evdev(kb.vk_code as u16) {
-                            let val = match w_param {
-                                WM_KEYDOWN | WM_SYSKEYDOWN => Some(1),
-                                WM_KEYUP | WM_SYSKEYUP => Some(0),
-                                _ => None,
-                            };
-                            if let Some(value) = val {
-                                let mut q =
-                                    shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                                q.push_back(WinKeyEvent {
-                                    code,
-                                    value,
-                                    is_pointer: false,
-                                    timestamp: Instant::now(),
-                                });
-                                shared.cv.notify_one();
-                            }
-                        }
+                let up = match w_param {
+                    WM_KEYDOWN | WM_SYSKEYDOWN => Some(false),
+                    WM_KEYUP | WM_SYSKEYUP => Some(true),
+                    _ => None,
+                };
+                if let (true, Some(up)) = (n_code >= 0 && l_param != 0, up) {
+                    if hooked_key(shared, &*(l_param as *const KBDLLHOOKSTRUCT), up) {
+                        return 1;
                     }
                 }
             }
@@ -582,11 +800,14 @@ mod imp {
     }
 
     impl WindowsInputMonitor {
-        pub fn new() -> Self {
+        /// `accept_injected` also treats keys injected by other software as typing.
+        pub fn new(accept_injected: bool) -> Self {
             let shared = Arc::new(HookShared {
-                queue: Mutex::new(VecDeque::new()),
+                state: Mutex::new(HookState::new()),
                 cv: Condvar::new(),
                 hook: AtomicPtr::new(ptr::null_mut()),
+                accept_injected,
+                replay: Mutex::new(()),
             });
             let stop = Arc::new(AtomicBool::new(false));
             let thread_id = Arc::new(AtomicU32::new(0));
@@ -625,6 +846,17 @@ mod imp {
                             let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
                             if ret <= 0 {
                                 break;
+                            }
+                            if msg.message == WM_TIMER {
+                                KillTimer(ptr::null_mut(), msg.w_param);
+                                let expired = {
+                                    let state = shared_bg.state();
+                                    state.hold_until.is_some() && !state.is_holding(Instant::now())
+                                };
+                                if expired {
+                                    shared_bg.replay_held();
+                                }
+                                continue;
                             }
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
@@ -678,57 +910,64 @@ mod imp {
             unsafe { (GetKeyState(0x14) & 0x0001) != 0 }
         }
 
-        fn poll_mouse_buttons(&mut self) -> Vec<WinKeyEvent> {
-            let mut out = Vec::new();
+        /// Queue new mouse clicks. Returns true if there were any.
+        fn queue_mouse_clicks(&mut self) -> bool {
+            let mut clicked = false;
             for (idx, &(vk, btn)) in MOUSE_BUTTON_VKS.iter().enumerate() {
                 let state = unsafe { GetAsyncKeyState(vk) };
                 let down = (state as u16 & 0x8000) != 0;
                 let tapped = (state as u16 & 0x0001) != 0 && !down;
                 if (down && !self.mouse_down[idx]) || tapped {
-                    out.push(WinKeyEvent {
-                        code: btn,
-                        value: 1,
-                        is_pointer: true,
-                        timestamp: Instant::now(),
-                    });
+                    self.shared.state().queue.push_back(WinKeyEvent { code: btn, value: 1 });
+                    clicked = true;
                 }
                 self.mouse_down[idx] = down;
             }
-            out
+            clicked
         }
 
-        pub fn read_nonblocking(&mut self) -> Vec<WinKeyEvent> {
-            let mut out: Vec<WinKeyEvent> = {
-                let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
-            };
-            let mouse = self.poll_mouse_buttons();
-            if !mouse.is_empty() {
-                out.extend(mouse);
-                out.sort_by_key(|ev| ev.timestamp);
-            }
-            out
-        }
-
-        pub fn poll(&mut self, timeout: Duration) -> Vec<WinKeyEvent> {
+        /// The next event, waiting up to `timeout` for one.
+        pub fn poll(&mut self, timeout: Duration) -> Option<WinKeyEvent> {
             // Wake at least every 15 ms so polled mouse clicks are noticed while idle.
             let deadline = Instant::now() + timeout;
             loop {
-                let out = self.read_nonblocking();
-                if !out.is_empty() {
-                    return out;
+                self.queue_mouse_clicks();
+                let mut state = self.shared.state();
+                if let Some(event) = state.queue.pop_front() {
+                    return Some(event);
                 }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Vec::new();
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
                 }
-                let slice = (deadline - now).min(Duration::from_millis(15));
-                let guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = self
-                    .shared
-                    .cv
-                    .wait_timeout_while(guard, slice, |q| q.is_empty());
+                let _ = self.shared.cv.wait_timeout_while(
+                    state,
+                    left.min(Duration::from_millis(15)),
+                    |s| s.queue.is_empty(),
+                );
             }
+        }
+
+        /// Hold back new typing. Returns the events the app already has but [`Self::poll`]
+        /// hasn't returned; they stay queued.
+        pub fn begin_hold(&mut self) -> Vec<WinKeyEvent> {
+            self.queue_mouse_clicks();
+            self.shared.state().begin_hold(Instant::now())
+        }
+
+        /// False if the hold timed out or a click may have moved the cursor since it began.
+        pub fn hold_intact(&mut self) -> bool {
+            !self.queue_mouse_clicks() && self.shared.state().is_holding(Instant::now())
+        }
+
+        /// Drop the `count` oldest queued events.
+        pub fn discard(&mut self, count: usize) {
+            self.shared.state().queue.drain(..count);
+        }
+
+        /// Re-send the held keys and let typing through again.
+        pub fn end_hold(&mut self) {
+            self.shared.replay_held();
         }
 
         pub fn close(&mut self) {
@@ -754,7 +993,7 @@ mod imp {
 
     impl Default for WindowsInputMonitor {
         fn default() -> Self {
-            Self::new()
+            Self::new(false)
         }
     }
 
@@ -765,97 +1004,25 @@ mod imp {
     }
 
     /// Win32 `SendInput` keyboard injector.
-    pub struct WindowsVirtualKeyboard {
-        pub key_delay: Duration,
-    }
+    pub struct WindowsVirtualKeyboard;
 
     impl WindowsVirtualKeyboard {
-        pub fn new(key_delay_ms: f64) -> Self {
-            Self {
-                key_delay: Duration::from_secs_f64((key_delay_ms / 1000.0).max(0.0)),
-            }
-        }
-
-        fn send_vk(&self, vk: u16, key_up: bool) {
-            let inp = INPUT {
-                input_type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: vk,
-                        w_scan: 0,
-                        dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(1, &inp, mem::size_of::<INPUT>() as i32);
-            }
-        }
-
-        pub fn tap(&self, evdev_code: u16, delay: Option<Duration>) {
-            let Some(vk) = evdev_to_vk(evdev_code) else {
-                return;
-            };
-            let d = delay.unwrap_or(self.key_delay);
-            self.send_vk(vk, false);
-            if !d.is_zero() {
-                thread::sleep(d);
-            }
-            self.send_vk(vk, true);
-            if !d.is_zero() {
-                thread::sleep(d);
-            }
-        }
-
-        /// Send `backspaces` + `keys` as one non-interleavable Win32 `SendInput` sequence
-        /// so fast typing cannot interleave letters into the middle of a correction.
-        pub fn replace_batch(&self, backspaces: usize, keys: &[KeyStroke]) -> bool {
-            let Some(seq) = build_replace_batch_vks(backspaces, keys) else {
+        /// Send `backspaces` + `keys`, then re-send `pending` as the user's own typing, as one
+        /// non-interleavable Win32 `SendInput` sequence.
+        pub fn replace_batch(
+            &self,
+            backspaces: usize,
+            keys: &[KeyStroke],
+            pending: &[WinKeyEvent],
+        ) -> bool {
+            let mut shifts = vec![VK_LSHIFT, VK_RSHIFT];
+            shifts.retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+            let Some(batch) = build_replace_batch(backspaces, keys, pending, &shifts) else {
                 return false;
             };
-            if seq.is_empty() {
-                return true;
-            }
-            let inputs: Vec<INPUT> = seq
-                .into_iter()
-                .map(|(vk, key_up)| INPUT {
-                    input_type: INPUT_KEYBOARD,
-                    u: INPUT_UNION {
-                        ki: KEYBDINPUT {
-                            w_vk: vk,
-                            w_scan: 0,
-                            dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
-                            time: 0,
-                            dw_extra_info: 0,
-                        },
-                    },
-                })
-                .collect();
-            let sent = unsafe {
-                SendInput(
-                    inputs.len() as UINT,
-                    inputs.as_ptr(),
-                    mem::size_of::<INPUT>() as i32,
-                )
-            };
-            sent as usize == inputs.len()
+            let inputs: Vec<INPUT> = batch.into_iter().map(|(key, mark)| key_input(key, mark)).collect();
+            send_inputs(&inputs)
         }
-
-        pub fn send_backspaces(&self, count: usize) {
-            self.replace_batch(count, &[]);
-        }
-
-        pub fn send_switch_layout(&self, _method: &str) {
-            // Direct HKL switching happens in WindowsLayoutManager::switch_to.
-        }
-
-        pub fn replay_keystrokes(&self, keys: &[KeyStroke]) {
-            self.replace_batch(0, keys);
-        }
-
-        pub fn close(&mut self) {}
     }
 }
 
@@ -918,7 +1085,7 @@ mod imp {
     }
 
     impl WindowsInputMonitor {
-        pub fn new() -> Self {
+        pub fn new(_accept_injected: bool) -> Self {
             Self {
                 permission_errors: vec![
                     "WindowsInputMonitor is only supported on Windows".to_string()
@@ -950,47 +1117,42 @@ mod imp {
             false
         }
 
-        pub fn read_nonblocking(&mut self) -> Vec<WinKeyEvent> {
+        pub fn poll(&mut self, _timeout: Duration) -> Option<WinKeyEvent> {
+            None
+        }
+
+        pub fn begin_hold(&mut self) -> Vec<WinKeyEvent> {
             Vec::new()
         }
 
-        pub fn poll(&mut self, _timeout: Duration) -> Vec<WinKeyEvent> {
-            Vec::new()
+        pub fn hold_intact(&mut self) -> bool {
+            false
         }
+
+        pub fn discard(&mut self, _count: usize) {}
+
+        pub fn end_hold(&mut self) {}
 
         pub fn close(&mut self) {}
     }
 
     impl Default for WindowsInputMonitor {
         fn default() -> Self {
-            Self::new()
+            Self::new(false)
         }
     }
 
-    pub struct WindowsVirtualKeyboard {
-        pub key_delay: Duration,
-    }
+    pub struct WindowsVirtualKeyboard;
 
     impl WindowsVirtualKeyboard {
-        pub fn new(key_delay_ms: f64) -> Self {
-            Self {
-                key_delay: Duration::from_secs_f64((key_delay_ms / 1000.0).max(0.0)),
-            }
-        }
-
-        pub fn tap(&self, _evdev_code: u16, _delay: Option<Duration>) {}
-
-        pub fn replace_batch(&self, _backspaces: usize, _keys: &[KeyStroke]) -> bool {
+        pub fn replace_batch(
+            &self,
+            _backspaces: usize,
+            _keys: &[KeyStroke],
+            _pending: &[WinKeyEvent],
+        ) -> bool {
             false
         }
-
-        pub fn send_backspaces(&self, _count: usize) {}
-
-        pub fn send_switch_layout(&self, _method: &str) {}
-
-        pub fn replay_keystrokes(&self, _keys: &[KeyStroke]) {}
-
-        pub fn close(&mut self) {}
     }
 }
 
@@ -1040,16 +1202,126 @@ mod tests {
         assert_eq!(hkl_to_layout(0x040C_040C), None); // French
     }
 
+    /// `(vk, is_key_up, is_replayed)` for each key in the batch.
+    fn batch(keys: &[KeyStroke], pending: &[(u16, i32)], shifts_down: &[u16]) -> Vec<(u16, bool, bool)> {
+        let pending: Vec<_> =
+            pending.iter().map(|&(code, value)| WinKeyEvent { code, value }).collect();
+        let batch = build_replace_batch(1, keys, &pending, shifts_down).expect("valid batch");
+        batch.iter().map(|(k, mark)| (k.vk, k.up, *mark == REPLAYED_KEY)).collect()
+    }
+
     #[test]
     fn replace_batch_sequence_order_and_shift_transitions() {
-        let seq = build_replace_batch_vks(
-            1,
-            &[KeyStroke::new(KEY_A, true), KeyStroke::new(KEY_SPACE, false)],
-        )
-        .expect("valid batch");
-        let vks: Vec<u16> = seq.iter().map(|&(vk, _)| vk).collect();
-        let ups: Vec<bool> = seq.iter().map(|&(_, up)| up).collect();
+        let seq = batch(&[KeyStroke::new(KEY_A, true), KeyStroke::new(KEY_SPACE, false)], &[], &[]);
+        let vks: Vec<u16> = seq.iter().map(|&(vk, ..)| vk).collect();
+        let ups: Vec<bool> = seq.iter().map(|&(_, up, _)| up).collect();
         assert_eq!(vks, vec![0x08, 0x08, 0xA0, 0x41, 0x41, 0xA0, 0x20, 0x20]);
         assert_eq!(ups, vec![false, true, false, false, true, true, false, true]);
+    }
+
+    #[test]
+    fn replace_batch_keeps_shift_out_of_the_fix_and_right_for_pending_keys() {
+        let a = [KeyStroke::new(KEY_A, false)];
+        let fix = [(0x08, false, false), (0x08, true, false), (A, false, false), (A, true, false)];
+
+        // Held throughout: lifted for the fix, then restored.
+        let mut expected = vec![(VK_RSHIFT, true, false)];
+        expected.extend(fix);
+        expected.push((VK_RSHIFT, false, false));
+        assert_eq!(batch(&a, &[], &[VK_RSHIFT]), expected);
+
+        // Pressed after pending B: B stays lowercase.
+        let mut expected = vec![(VK_LSHIFT, true, false)];
+        expected.extend(fix);
+        expected.extend([(B, false, true), (B, true, true), (VK_LSHIFT, false, true)]);
+        assert_eq!(batch(&a, &[(KEY_B, 1), (KEY_B, 0), (KEY_LEFTSHIFT, 1)], &[VK_LSHIFT]), expected);
+
+        // Released after pending B: B stays uppercase.
+        let mut expected = fix.to_vec();
+        expected.push((VK_LSHIFT, false, false));
+        expected.extend([(B, false, true), (B, true, true), (VK_LSHIFT, true, true)]);
+        assert_eq!(batch(&a, &[(KEY_B, 1), (KEY_B, 0), (KEY_LEFTSHIFT, 0)], &[]), expected);
+    }
+
+    #[test]
+    fn injected_keys_are_told_apart_by_marker() {
+        for accept in [false, true] {
+            assert_eq!(key_source(0x41, true, OWN_KEY, accept), KeySource::Ignored);
+            assert_eq!(key_source(0x41, true, REPLAYED_KEY, accept), KeySource::Replayed);
+            assert_eq!(key_source(0x41, false, 0, accept), KeySource::Typing);
+            assert_eq!(key_source(VK_PACKET, true, 0, accept), KeySource::Ignored);
+        }
+        assert_eq!(key_source(0x41, true, 0, false), KeySource::Ignored);
+        assert_eq!(key_source(0x41, true, 0, true), KeySource::Typing);
+    }
+
+    const A: u16 = 0x41;
+    const B: u16 = 0x42;
+
+    fn down(vk: u16) -> RawKey {
+        RawKey::new(vk, false)
+    }
+
+    fn up(vk: u16) -> RawKey {
+        RawKey::new(vk, true)
+    }
+
+    #[test]
+    fn keys_pass_and_queue_without_a_hold() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        assert!(!hook.on_key(down(A), KeySource::Typing, now));
+        assert!(!hook.on_key(up(A), KeySource::Typing, now));
+        assert!(!hook.on_key(down(B), KeySource::Ignored, now));
+        let queued: Vec<_> = hook.queue.iter().map(|e| (e.code, e.value)).collect();
+        assert_eq!(queued, [(KEY_A, 1), (KEY_A, 0)]);
+    }
+
+    #[test]
+    fn hold_swallows_new_keys_and_replays_them_in_order() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.on_key(down(A), KeySource::Typing, now);
+        assert_eq!(hook.begin_hold(now), [WinKeyEvent { code: KEY_A, value: 1 }]);
+
+        // The app has A's key-down, so it gets the key-up too.
+        assert!(!hook.on_key(up(A), KeySource::Typing, now));
+        // Keys the daemon doesn't know (F5) must keep their place as well.
+        let typed = [down(B), up(B), down(0x74), up(0x74), down(A)];
+        assert!(typed.iter().all(|&k| hook.on_key(k, KeySource::Typing, now)));
+        assert_eq!(hook.queue.len(), 2);
+        assert_eq!(hook.next_replay(), typed);
+
+        // Until the re-send is over, more typing (and A's key-up) waits its turn.
+        assert!(!hook.on_key(down(B), KeySource::Replayed, now));
+        assert!(hook.on_key(up(A), KeySource::Typing, now));
+        assert_eq!(hook.next_replay(), [up(A)]);
+        assert!(hook.next_replay().is_empty());
+        assert!(!hook.is_holding(now));
+        assert!(!hook.on_key(down(A), KeySource::Typing, now));
+    }
+
+    #[test]
+    fn shift_released_during_a_hold_stays_in_order() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.on_key(down(VK_LSHIFT), KeySource::Typing, now);
+        hook.begin_hold(now);
+        let typed = [down(A), up(VK_LSHIFT), up(A)];
+        assert!(typed.iter().all(|&k| hook.on_key(k, KeySource::Typing, now)));
+        assert_eq!(hook.next_replay(), typed);
+    }
+
+    #[test]
+    fn hold_times_out_without_sticking_keys() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.begin_hold(now);
+        assert!(hook.on_key(down(A), KeySource::Typing, now));
+        let late = now + MAX_HOLD;
+        assert!(!hook.is_holding(late));
+        assert!(!hook.on_key(down(B), KeySource::Typing, late));
+        assert!(!hook.on_key(up(B), KeySource::Typing, late));
+        // A's key-down hasn't been re-sent yet, so its key-up still has to wait for it.
+        assert!(hook.on_key(up(A), KeySource::Typing, late));
+        assert_eq!(hook.next_replay(), [down(A), up(A)]);
+        assert!(hook.next_replay().is_empty());
+        assert!(!hook.on_key(up(A), KeySource::Typing, late));
     }
 }
