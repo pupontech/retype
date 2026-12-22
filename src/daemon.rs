@@ -76,6 +76,13 @@ trait PlatformBackend {
     ) -> bool {
         false
     }
+    /// True if the Enter being handled hasn't reached the app yet. Only a backend that otherwise
+    /// passes every key through needs this: an app that sends on Enter can't be corrected after.
+    fn trigger_withheld(&mut self) -> bool {
+        false
+    }
+    /// Let a withheld Enter through.
+    fn release_trigger(&mut self) {}
     fn notify(&self, title: &str, message: &str);
     fn keyboard_names(&self) -> Vec<String>;
 }
@@ -678,6 +685,13 @@ impl RetypeDaemon {
     }
 
     fn handle_event<B: PlatformBackend>(&mut self, ev: KeyEvent, backend: &mut B) {
+        self.handle_key(ev, backend);
+        if ev.value == 1 && is_enter_key(ev.code) {
+            backend.release_trigger();
+        }
+    }
+
+    fn handle_key<B: PlatformBackend>(&mut self, ev: KeyEvent, backend: &mut B) {
         let code = ev.code;
         let val = ev.value;
 
@@ -897,6 +911,11 @@ impl RetypeDaemon {
 
         if is_universal_trigger(code, self.held_shift) || is_enter_key(code) {
             let trigger_ks = KeyStroke::new(code, self.held_shift);
+            // A withheld Enter follows the fix by itself. One the app already has may have sent
+            // the text, so the word is left alone.
+            let withheld = is_enter_key(code) && backend.trigger_withheld();
+            let fixable = withheld || !(is_enter_key(code) && backend.supports_batch_replace());
+            let edit_trigger = (!withheld).then_some(trigger_ks);
             if code == KEY_SPACE && !self.held_shift {
                 self.last_space_at = Some(Instant::now());
             } else {
@@ -910,6 +929,7 @@ impl RetypeDaemon {
                     .config
                     .layout_switching
                     .then(|| self.detector.detect(&self.word_buf, cur_layout, &self.enabled_layouts))
+                    .filter(|_| fixable)
                     .flatten()
                     .filter(|dec| {
                         if !self.buf_poisoned {
@@ -927,7 +947,7 @@ impl RetypeDaemon {
                             && self.detector.wf(dec.to_layout).zipf(&to_low) >= 4.0
                     });
                 if let Some(dec) = switch_dec {
-                    if self.switch_word(backend, &dec, Some(trigger_ks), "Auto-switch") {
+                    if self.switch_word(backend, &dec, edit_trigger, "Auto-switch") {
                         self.update_prev_word_entry(&dec.to_text, trigger_ks, dec.to_layout);
                         self.push_prev_word(dec.to_text);
                         self.clear_word();
@@ -937,7 +957,7 @@ impl RetypeDaemon {
                     return;
                 }
 
-                if !self.buf_poisoned && self.config.minor_typo_correction {
+                if !self.buf_poisoned && self.config.minor_typo_correction && fixable {
                     let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
 
                     // 1) Space-shift & accidental-space merge across (prev_word, cur_word)
@@ -968,7 +988,7 @@ impl RetypeDaemon {
                             if let Some(td) = space_fix {
                                 if let Some(new_keys) = self.typo_keys(&td) {
                                     let del_len = prev_keys.len() + 1 + self.word_buf.len();
-                                    if self.fix_typo(backend, &td, del_len, new_keys, Some(trigger_ks), "Space-shift fix") {
+                                    if self.fix_typo(backend, &td, del_len, new_keys, edit_trigger, "Space-shift fix") {
                                         let _ = self.prev_words.pop_back();
                                         for tok in td.to_text.split_whitespace() {
                                             self.push_prev_word(tok.to_string());
@@ -986,7 +1006,7 @@ impl RetypeDaemon {
                                 if let Some(new_keys) = self.typo_keys(&td) {
                                     let del_len = self.word_buf.len()
                                         + if replaces_prev { prev_keys.len() + 1 } else { 0 };
-                                    if !self.fix_typo(backend, &td, del_len, new_keys, Some(trigger_ks), "Context typo fix") {
+                                    if !self.fix_typo(backend, &td, del_len, new_keys, edit_trigger, "Context typo fix") {
                                         self.forget_recent_words();
                                         return;
                                     }
@@ -1013,7 +1033,7 @@ impl RetypeDaemon {
                     if let Some(td) = typo {
                         if let Some(new_keys) = self.typo_keys(&td) {
                             let old_len = self.word_buf.len();
-                            if self.fix_typo(backend, &td, old_len, new_keys, Some(trigger_ks), "Minor typo fix") {
+                            if self.fix_typo(backend, &td, old_len, new_keys, edit_trigger, "Minor typo fix") {
                                 self.prev_ambig_words.clear();
                                 self.update_prev_word_entry(&td.to_text, trigger_ks, cur_layout);
                                 for tok in td.to_text.split_whitespace() {
@@ -1396,6 +1416,12 @@ impl RetypeDaemon {
             fn end_hold(&mut self) {
                 self.monitor.end_hold();
             }
+            fn trigger_withheld(&mut self) -> bool {
+                self.monitor.trigger_withheld()
+            }
+            fn release_trigger(&mut self) {
+                self.monitor.end_hold();
+            }
             fn replace_batch(&mut self, backspaces: usize, keys: &[KeyStroke], pending: &[KeyEvent]) -> bool {
                 let pending: Vec<_> =
                     pending.iter().map(|ev| WinKeyEvent { code: ev.code, value: ev.value }).collect();
@@ -1447,6 +1473,7 @@ impl RetypeDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keycodes::KEY_ENTER;
 
     struct MockBackend {
         layout: Layout,
@@ -1730,6 +1757,9 @@ mod tests {
         holds: usize,
         batches: usize,
         switches: Vec<Layout>,
+        /// Windows-style: Enter waits for the daemon instead of reaching `text` first.
+        withholds_enter: bool,
+        enter_withheld: bool,
     }
 
     impl FakeBackend {
@@ -1747,6 +1777,8 @@ mod tests {
                 holds: 0,
                 batches: 0,
                 switches: Vec::new(),
+                withholds_enter: passive,
+                enter_withheld: false,
             }
         }
 
@@ -1754,6 +1786,7 @@ mod tests {
             match code {
                 KEY_BACKSPACE => drop(self.text.pop()),
                 KEY_SPACE => self.text.push(' '),
+                KEY_ENTER => self.text.push('\n'),
                 _ => self.text.extend(map_key(code, self.layout).map(|(lo, hi)| if shift { hi } else { lo })),
             }
         }
@@ -1766,7 +1799,14 @@ mod tests {
         }
 
         fn press_event(&mut self, ev: KeyEvent) {
-            if self.passive && ev.value == 1 {
+            if self.enter_withheld {
+                // Everything behind a withheld Enter waits with it.
+                self.held.push(ev);
+                return;
+            }
+            if ev.code == KEY_ENTER && ev.value == 1 && self.withholds_enter {
+                self.enter_withheld = true;
+            } else if self.passive && ev.value == 1 {
                 self.insert(ev.code, false);
             }
             self.queue.push_back(ev);
@@ -1776,6 +1816,7 @@ mod tests {
     fn presses(us_text: &str) -> Vec<KeyEvent> {
         let taps = us_text.chars().map(|c| match c {
             ' ' => KEY_SPACE,
+            '\n' => KEY_ENTER,
             '\u{8}' => KEY_BACKSPACE,
             '<' => crate::keycodes::KEY_LEFT,
             c => string_to_keystrokes(&c.to_string(), Layout::Us).unwrap()[0].code,
@@ -1824,6 +1865,9 @@ mod tests {
         fn end_hold(&mut self) {
             assert!(self.holding);
             self.holding = false;
+            if std::mem::take(&mut self.enter_withheld) {
+                self.insert(KEY_ENTER, false);
+            }
             for ev in std::mem::take(&mut self.held) {
                 self.press_event(ev);
             }
@@ -1839,6 +1883,15 @@ mod tests {
             self.queue.drain(..pending.len());
             pending.iter().for_each(|&ev| self.press_event(ev));
             true
+        }
+        fn trigger_withheld(&mut self) -> bool {
+            self.enter_withheld
+        }
+        fn release_trigger(&mut self) {
+            if self.enter_withheld {
+                self.holding = true;
+                self.end_hold();
+            }
         }
         fn notify(&self, _title: &str, _message: &str) {}
         fn keyboard_names(&self) -> Vec<String> {
@@ -1959,6 +2012,28 @@ mod tests {
             daemon.run(&mut app);
         }
         assert_eq!(app.text, "i the f ");
+    }
+
+    #[test]
+    fn a_word_ended_by_enter_is_fixed_only_before_the_app_gets_enter() {
+        for (typed, fixed) in [("teh\n", "the\n"), ("akuo\n", "שלום\n"), ("hello\n", "hello\n")] {
+            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(PASSIVE));
+            app.press(typed);
+            daemon.run(&mut app);
+            assert_eq!(app.text, fixed);
+
+            // Enter got there first (say the hold ran out): the text may already be sent.
+            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(PASSIVE));
+            app.withholds_enter = false;
+            app.press(typed);
+            daemon.run(&mut app);
+            assert_eq!((app.text.as_str(), app.batches), (typed, 0));
+
+            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(false));
+            app.press(typed);
+            daemon.run(&mut app);
+            assert_eq!(app.text, fixed);
+        }
     }
 
     #[test]
