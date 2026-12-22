@@ -1,5 +1,7 @@
 //! Cross-platform Rust daemon loop (Linux evdev/uinput, macOS CGEventTap/TIS, Windows WH_KEYBOARD_LL).
 
+mod desktop;
+use desktop::Desktop;
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 use std::io;
@@ -27,6 +29,8 @@ use crate::update_check::{
 
 #[derive(serde::Serialize, Clone)]
 struct RecentSwitch {
+    seq: u64,
+    kind: String,
     time: String,
     from: String,
     to: String,
@@ -83,6 +87,28 @@ fn install_signal_handlers() {
     }
 }
 
+fn hotkey_pressed(id: &str, code: u16, last: &mut Option<Instant>) -> bool {
+    let key = match id {
+        "double_rshift" => KEY_RIGHTSHIFT,
+        "double_lshift" => KEY_LEFTSHIFT,
+        "double_rctrl" => KEY_RIGHTCTRL,
+        "double_lctrl" => KEY_LEFTCTRL,
+        "double_ralt" => KEY_RIGHTALT,
+        "scrolllock" => return code == crate::keycodes::KEY_SCROLLLOCK,
+        "pause" => return code == crate::keycodes::KEY_PAUSE,
+        _ => return false,
+    };
+    if code != key {
+        *last = None;
+        return false;
+    }
+    if last.take().is_some_and(|t| t.elapsed() <= Duration::from_millis(380)) {
+        return true;
+    }
+    *last = Some(Instant::now());
+    false
+}
+
 pub struct RetypeDaemon {
     pub config: Config,
     pub detector: LanguageDetector,
@@ -111,8 +137,8 @@ pub struct RetypeDaemon {
     last_typo_fix: Option<(String, String, Instant)>,
     typo_bs_count: u8,
     suppressed_typos: FxHashSet<(String, String)>,
-    last_rshift_tap: Option<Instant>,
-    last_report_tap: Option<(u16, Instant)>,
+    last_toggle_tap: Option<Instant>,
+    last_report_tap: Option<Instant>,
     edit_report_armed_at: Option<Instant>,
     last_auto_report_at: Option<Instant>,
     pending_tray_shake: bool,
@@ -120,6 +146,19 @@ pub struct RetypeDaemon {
     switch_count: u64,
     recent_switches: VecDeque<RecentSwitch>,
     usage_state: Arc<Mutex<UsageState>>,
+}
+
+impl Drop for RetypeDaemon {
+    fn drop(&mut self) {
+        if self.switch_count == 0 {
+            return;
+        }
+        if let Ok(state) = self.usage_state.lock() {
+            if let Err(err) = state.save(None) {
+                eprintln!("[WARN] Could not save usage state: {err}");
+            }
+        }
+    }
 }
 
 impl RetypeDaemon {
@@ -159,14 +198,14 @@ impl RetypeDaemon {
             last_typo_fix: None,
             typo_bs_count: 0,
             suppressed_typos: FxHashSet::default(),
-            last_rshift_tap: None,
+            last_toggle_tap: None,
             last_report_tap: None,
             edit_report_armed_at: None,
             last_auto_report_at: None,
             pending_tray_shake: false,
             flight_recorder: FlightRecorder::new(480, 80, 60.0),
             switch_count: 0,
-            recent_switches: VecDeque::with_capacity(16),
+            recent_switches: VecDeque::with_capacity(50),
             usage_state,
         })
     }
@@ -182,6 +221,21 @@ impl RetypeDaemon {
     fn record_switch(&mut self, from: Layout, to: Layout, from_text: &str, to_text: &str, reason: &str) {
         self.switch_count += 1;
         let kind = if from == to { "typo_fix" } else { "switch" };
+        {
+            let mut state = self.usage_state.lock().unwrap();
+            state.correction_count += 1;
+            if from == to {
+                state.typo_count += 1;
+            } else {
+                state.layout_count += 1;
+            }
+            // Batch disk writes so correction latency is not dominated by storage.
+            if self.switch_count % 5 == 0 {
+                if let Err(err) = state.save(None) {
+                    eprintln!("[WARN] Could not save usage state: {err}");
+                }
+            }
+        }
         self.flight_recorder.record_decision(
             kind,
             from.as_str(),
@@ -196,15 +250,19 @@ impl RetypeDaemon {
             None,
             None,
         );
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() % 86400)
-            .unwrap_or(0);
-        let ts = format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
-        if self.recent_switches.len() >= 15 {
+        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+        if self.recent_switches.len() >= 50 {
             self.recent_switches.pop_back();
         }
         self.recent_switches.push_front(RecentSwitch {
+            seq: self.switch_count,
+            kind: match reason {
+                "shortcut" => "shortcut",
+                "typo:double-space" => "spacing",
+                "typo:late-shift" => "punctuation",
+                _ if from == to => "typo",
+                _ => "layout",
+            }.into(),
             time: ts,
             from: from.as_str().to_string(),
             to: to.as_str().to_string(),
@@ -306,6 +364,7 @@ impl RetypeDaemon {
         chosen
     }
 
+    #[cfg(target_os = "linux")]
     fn try_idle_correction<B: PlatformBackend>(&mut self, backend: &mut B) {
         if self.config.idle_correction_ms == 0
             || !self.enabled
@@ -525,34 +584,14 @@ impl RetypeDaemon {
             "",
         );
 
-        let toggle_code = match self.config.toggle_hotkey.as_str() {
-            "double_rshift" => Some(KEY_RIGHTSHIFT),
-            "double_lshift" => Some(KEY_LEFTSHIFT),
-            "double_rctrl" => Some(KEY_RIGHTCTRL),
-            "double_lctrl" => Some(KEY_LEFTCTRL),
-            "double_ralt" => Some(KEY_RIGHTALT),
-            _ => None,
-        };
-        let report_code = match self.config.report_hotkey.as_str() {
-            "double_rctrl" => Some(KEY_RIGHTCTRL),
-            "double_lctrl" => Some(KEY_LEFTCTRL),
-            "double_rshift" => Some(KEY_RIGHTSHIFT),
-            "double_lshift" => Some(KEY_LEFTSHIFT),
-            "double_ralt" => Some(KEY_RIGHTALT),
-            _ => None,
-        };
-
-        if val == 1 && report_code == Some(code) && self.enabled {
-            let now = Instant::now();
-            if let Some((prev_code, prev_t)) = self.last_report_tap {
-                if prev_code == code && now.duration_since(prev_t) <= Duration::from_millis(380) {
-                    self.last_report_tap = None;
-                    self.capture_issue_report("Double-tap Right Ctrl", "", Some(code), backend);
-                } else {
-                    self.last_report_tap = Some((code, now));
-                }
-            } else {
-                self.last_report_tap = Some((code, now));
+        if val == 1 {
+            if self.enabled && hotkey_pressed(&self.config.report_hotkey, code, &mut self.last_report_tap) {
+                let label = crate::tray::toggle_hotkey_label(&self.config.report_hotkey).to_owned();
+                self.capture_issue_report(&label, "", Some(code), backend);
+            }
+            if hotkey_pressed(&self.config.toggle_hotkey, code, &mut self.last_toggle_tap) {
+                self.apply_command("toggle");
+                backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
             }
         }
 
@@ -572,27 +611,13 @@ impl RetypeDaemon {
                                         last.shift = true;
                                     }
                                 }
+                                self.record_switch(cur_layout, cur_layout, &lo.to_string(), &hi.to_string(), "typo:late-shift");
                                 eprintln!("[INFO] Late-shift symbol fix [{}]: {:?} -> {:?}", cur_layout.as_str(), lo, hi);
                                 backend.forward_raw(code, val);
                                 return;
                             }
                         }
                     }
-                }
-            }
-            if toggle_code == Some(code) && val == 1 {
-                let now = Instant::now();
-                if let Some(prev) = self.last_rshift_tap {
-                    if now.duration_since(prev) <= Duration::from_millis(380) {
-                        self.last_rshift_tap = None;
-                        self.enabled = !self.enabled;
-                        self.clear_word();
-                        backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
-                    } else {
-                        self.last_rshift_tap = Some(now);
-                    }
-                } else {
-                    self.last_rshift_tap = Some(now);
                 }
             }
             backend.forward_raw(code, val);
@@ -612,21 +637,6 @@ impl RetypeDaemon {
                     backend.switch_layout(restore_lay, self.config.switch_timeout_ms);
                     eprintln!("[INFO] Shortcut restore [us -> {}]", restore_lay.as_str());
                     return;
-                }
-            }
-            if toggle_code == Some(code) && val == 1 {
-                let now = Instant::now();
-                if let Some(prev) = self.last_rshift_tap {
-                    if now.duration_since(prev) <= Duration::from_millis(380) {
-                        self.last_rshift_tap = None;
-                        self.enabled = !self.enabled;
-                        self.clear_word();
-                        backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
-                    } else {
-                        self.last_rshift_tap = Some(now);
-                    }
-                } else {
-                    self.last_rshift_tap = Some(now);
                 }
             }
             self.clear_word();
@@ -658,6 +668,9 @@ impl RetypeDaemon {
                 }
                 if backend.switch_layout(Layout::Us, self.config.switch_timeout_ms) {
                     self.shortcut_restore_layout = Some(cur_layout);
+                    let key = [KeyStroke::new(code, self.held_shift)];
+                    self.record_switch(cur_layout, Layout::Us, &render_keystrokes(&key, cur_layout),
+                        &render_keystrokes(&key, Layout::Us), "shortcut");
                     eprintln!(
                         "[INFO] Shortcut switch [{} -> us]: key={code}",
                         cur_layout.as_str()
@@ -726,6 +739,9 @@ impl RetypeDaemon {
             if let Some(prev_sp) = self.last_space_at {
                 if prev_sp.elapsed() <= Duration::from_millis(350) {
                     self.last_space_at = None;
+                    // Only the evdev backend suppresses the original key.
+                    #[cfg(target_os = "linux")]
+                    self.record_switch(cur_layout_for_rec, cur_layout_for_rec, "  ", " ", "typo:double-space");
                     eprintln!("[INFO] Double-space fix: '  ' -> ' '");
                     return;
                 }
@@ -769,7 +785,11 @@ impl RetypeDaemon {
                             batch_keys.push(*pt);
                         }
                         batch_keys.extend_from_slice(&keys);
-                        backend.replace_batch(total_bs, &batch_keys, Some(trigger_ks));
+                        if backend.replace_batch(total_bs, &batch_keys, Some(trigger_ks)) == Some(false) {
+                            self.prev_ambig_words.clear();
+                            self.clear_word();
+                            return;
+                        }
                     } else {
                         let released = backend.release_all_held();
                         let held_mods: Vec<u16> = released
@@ -846,7 +866,12 @@ impl RetypeDaemon {
                                 if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                                     if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                                         let del_len = prev_keys.len() + 1 + self.word_buf.len();
-                                        if backend.replace_batch(del_len, &new_keys, Some(trigger_ks)).is_none() {
+                                        let result = backend.replace_batch(del_len, &new_keys, Some(trigger_ks));
+                                        if result == Some(false) {
+                                            self.clear_word();
+                                            return;
+                                        }
+                                        if result.is_none() {
                                             let released = backend.release_all_held();
                                             let held_mods: Vec<u16> = released
                                                 .into_iter()
@@ -888,7 +913,12 @@ impl RetypeDaemon {
                                         self.word_buf.len()
                                     };
                                     if let Some(new_keys) = string_to_keystrokes(&replace_str, cur_layout) {
-                                        if backend.replace_batch(del_len, &new_keys, Some(trigger_ks)).is_none() {
+                                        let result = backend.replace_batch(del_len, &new_keys, Some(trigger_ks));
+                                        if result == Some(false) {
+                                            self.clear_word();
+                                            return;
+                                        }
+                                        if result.is_none() {
                                             let released = backend.release_all_held();
                                             let held_mods: Vec<u16> = released
                                                 .into_iter()
@@ -934,7 +964,12 @@ impl RetypeDaemon {
                         if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                             if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                                 let old_len = self.word_buf.len();
-                                if backend.replace_batch(old_len, &new_keys, Some(trigger_ks)).is_none() {
+                                let result = backend.replace_batch(old_len, &new_keys, Some(trigger_ks));
+                                if result == Some(false) {
+                                    self.clear_word();
+                                    return;
+                                }
+                                if result.is_none() {
                                     let released = backend.release_all_held();
                                     let held_mods: Vec<u16> = released
                                         .into_iter()
@@ -1107,7 +1142,9 @@ impl RetypeDaemon {
             "running": self.running.load(Ordering::SeqCst),
             "enabled": self.enabled,
             "minor_typo_correction": self.config.minor_typo_correction,
+            "correction_toast": self.config.correction_toast,
             "toggle_hotkey": self.config.toggle_hotkey,
+            "report_hotkey": self.config.report_hotkey,
             "check_updates": self.config.check_updates,
             "update_available": upd_avail,
             "latest_version": latest,
@@ -1121,46 +1158,43 @@ impl RetypeDaemon {
             "model": self.detector.model_info(),
             "keyboards": keyboards,
             "switch_count": self.switch_count,
+            "correction_count": st.correction_count,
+            "typo_count": st.typo_count,
+            "layout_count": st.layout_count,
             "recent_switches": self.recent_switches,
         })
     }
 
-    #[cfg(unix)]
-    fn handle_ipc(&mut self, listener: &std::os::unix::net::UnixListener, current_layout: Layout, keyboards: &[String]) {
-        use std::io::{Read, Write};
-        let Ok((mut conn, _)) = listener.accept() else {
-            return;
-        };
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut raw = String::new();
-        let _ = conn.read_to_string(&mut raw);
-        let trimmed = raw.trim();
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let cmd = parts.next().unwrap_or("status");
-        let arg = parts.next().unwrap_or("").trim();
-
-        match cmd {
-            "toggle" => self.enabled = !self.enabled,
-            "pause" => self.enabled = false,
-            "resume" => self.enabled = true,
-            "typos" => {
-                if matches!(arg, "on" | "1" | "true") {
-                    self.config.minor_typo_correction = true;
-                } else if matches!(arg, "off" | "0" | "false") {
-                    self.config.minor_typo_correction = false;
-                }
-            }
-            "updates" => {
-                if matches!(arg, "on" | "1" | "true") {
-                    self.config.check_updates = true;
-                } else if matches!(arg, "off" | "0" | "false") {
-                    self.config.check_updates = false;
-                }
-            }
+    fn apply_command(&mut self, raw: &str) {
+        match raw.trim() {
             "quit" => self.running.store(false, Ordering::SeqCst),
+            "clear_recent" => self.recent_switches.clear(),
+            cmd if self.config.apply_setting(cmd) => {
+                if self.enabled != self.config.enabled {
+                    self.enabled = self.config.enabled;
+                    self.clear_word();
+                    self.prev_ambig_words.clear();
+                    self.prev_word_entry = None;
+                }
+                self.last_toggle_tap = None;
+                self.last_report_tap = None;
+                if let Err(err) = self.config.save() {
+                    eprintln!("[WARN] Could not save config: {err}");
+                }
+            }
             _ => {}
         }
+    }
 
+    #[cfg(unix)]
+    fn handle_ipc(&mut self, listener: &std::os::unix::net::UnixListener, current_layout: Layout, keyboards: &[String]) {
+        use std::io::Write;
+        let Ok((mut conn, _)) = listener.accept() else { return };
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(150)));
+        let _ = conn.set_write_timeout(Some(Duration::from_millis(150)));
+        let Ok(raw) = crate::ipc::read_request(&mut conn) else { return };
+        if raw.is_empty() { return; }
+        self.apply_command(&raw);
         let resp = self.build_status_json(current_layout, keyboards);
         let _ = conn.write_all(format!("{resp}\n").as_bytes());
     }
@@ -1227,82 +1261,7 @@ impl RetypeDaemon {
         };
         self.start_update_checker();
 
-        // Start native Linux StatusNotifierItem tray icon
-        let tray_enabled_flag = Arc::new(AtomicBool::new(self.enabled));
-        let tray_typos_flag = Arc::new(AtomicBool::new(self.config.minor_typo_correction));
-        let tray_running = Arc::clone(&self.running);
-        let tray_state_arc = Arc::clone(&self.usage_state);
-        let tray_hotkey = Arc::new(Mutex::new(self.config.toggle_hotkey.clone()));
-        let mut tray = if self.config.tray_enabled {
-            let ef_get = Arc::clone(&tray_enabled_flag);
-            let tf_get = Arc::clone(&tray_typos_flag);
-            let st_get = Arc::clone(&tray_state_arc);
-            let hk_get = Arc::clone(&tray_hotkey);
-            let ef_set = Arc::clone(&tray_enabled_flag);
-            let tf_set = Arc::clone(&tray_typos_flag);
-            let hk_set = Arc::clone(&tray_hotkey);
-            let run_quit = Arc::clone(&tray_running);
-            let st_open = Arc::clone(&tray_state_arc);
-            let st_chk = Arc::clone(&tray_state_arc);
-            let ctrl = TrayController {
-                get_state: Arc::new(move || {
-                    let st = st_get.lock().unwrap();
-                    let latest = st.latest_known_version.clone();
-                    let upd = !latest.is_empty() && is_newer_version(&latest, Some(VERSION));
-                    TrayState {
-                        enabled: ef_get.load(Ordering::SeqCst),
-                        minor_typo_correction: tf_get.load(Ordering::SeqCst),
-                        toggle_hotkey: hk_get.lock().unwrap().clone(),
-                        layout: "us".to_string(),
-                        update_available: upd,
-                        latest_version: latest,
-                        ..Default::default()
-                    }
-                }),
-                set_enabled: Arc::new(move |v| ef_set.store(v, Ordering::SeqCst)),
-                set_minor_typo_correction: Arc::new(move |v| tf_set.store(v, Ordering::SeqCst)),
-                set_toggle_hotkey: Arc::new(move |hk: &str| *hk_set.lock().unwrap() = hk.to_string()),
-                request_quit: Arc::new(move || {
-                    run_quit.store(false, Ordering::SeqCst);
-                    GLOBAL_STOP.store(true, Ordering::SeqCst);
-                }),
-                set_autostart: None,
-                open_accessibility_settings: None,
-                set_report_hotkey: None,
-                set_auto_report_on_edit: None,
-                open_update_url: Some(Arc::new(move || {
-                    let url = st_open.lock().unwrap().latest_download_url.clone();
-                    open_download_url(if url.is_empty() { None } else { Some(&url) });
-                })),
-                check_for_updates: Some(Arc::new(move || {
-                    let st_c = Arc::clone(&st_chk);
-                    thread::spawn(move || {
-                        let res = fetch_latest_version(None, 5.0, None);
-                        if res.ok {
-                            let mut st = st_c.lock().unwrap();
-                            st.latest_known_version = res.latest_version.clone();
-                            st.latest_download_url = res.download_url.clone();
-                            let _ = st.save(None);
-                            let msg = if res.update_available {
-                                format_update_toast(&res.latest_version, Some(VERSION), None, None)
-                            } else {
-                                format!("Retype v{VERSION} is up to date.")
-                            };
-                            send_desktop_notification("retype", &msg);
-                        }
-                    });
-                })),
-            };
-            let mut handle = TrayHandle::new(Arc::new(ctrl));
-            if handle.start() {
-                eprintln!("[INFO] Taskbar tray icon active");
-                Some(handle)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mut desktop = Desktop::new(self, backend.current_layout());
 
         eprintln!(
             "[INFO] retype (Rust v{VERSION}) started | layout={} | model={} | keyboards={:?}",
@@ -1313,49 +1272,19 @@ impl RetypeDaemon {
 
         install_signal_handlers();
         while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
-            // Sync any tray toggle changes back into daemon state
-            let te = tray_enabled_flag.load(Ordering::SeqCst);
-            if te != self.enabled {
-                self.enabled = te;
-                self.clear_word();
-                if let Some(ref mut t) = tray {
-                    t.refresh();
-                }
-            }
-            let tt = tray_typos_flag.load(Ordering::SeqCst);
-            if tt != self.config.minor_typo_correction {
-                self.config.minor_typo_correction = tt;
-                let _ = self.config.save();
-            }
             let (events, ipc_ready) = monitor.poll_events(Some(listener.as_raw_fd()), 60);
             if events.is_empty() {
                 self.try_idle_correction(&mut backend);
             } else {
                 for ev in events {
                     self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
-                    tray_enabled_flag.store(self.enabled, Ordering::SeqCst);
-                    if self.pending_tray_shake {
-                        self.pending_tray_shake = false;
-                        if let Some(ref mut t) = tray {
-                            t.shake();
-                        }
-                    }
                 }
             }
+            let lay = backend.current_layout();
             if ipc_ready {
-                let lay = backend.current_layout();
-                let kbs = backend.keyboard_names();
-                self.handle_ipc(&listener, lay, &kbs);
-                tray_enabled_flag.store(self.enabled, Ordering::SeqCst);
-                tray_typos_flag.store(self.config.minor_typo_correction, Ordering::SeqCst);
-                if let Some(ref mut t) = tray {
-                    t.refresh();
-                }
+                self.handle_ipc(&listener, lay, &backend.keyboard_names());
             }
-        }
-
-        if let Some(ref mut t) = tray {
-            t.stop();
+            desktop.tick(self, lay);
         }
 
         let _ = std::fs::remove_file(control_socket_path());
@@ -1408,6 +1337,7 @@ impl RetypeDaemon {
         self.start_update_checker();
         install_signal_handlers();
 
+        let mut desktop = Desktop::new(self, backend.current_layout());
         eprintln!("[INFO] retype (Rust v{VERSION}) started on macOS");
         while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
             let events = monitor.poll(Duration::from_millis(50));
@@ -1417,6 +1347,7 @@ impl RetypeDaemon {
             let lay = backend.current_layout();
             let kbs = backend.keyboard_names();
             self.handle_ipc(&listener, lay, &kbs);
+            desktop.tick(self, lay);
         }
         monitor.close();
         Ok(())
@@ -1477,7 +1408,9 @@ impl RetypeDaemon {
             }
         }
 
-        let _lock = WindowsSingleInstanceLock::acquire(None);
+        let _lock = WindowsSingleInstanceLock::acquire(None)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "Retype is already running"))?;
+        let requests = crate::ipc::bind_windows_listener()?;
         let mut monitor = WindowsInputMonitor::new();
         let mut backend = WinBackend {
             vkbd: WindowsVirtualKeyboard::new(self.config.key_delay_ms),
@@ -1485,14 +1418,39 @@ impl RetypeDaemon {
         };
         self.start_update_checker();
 
+        let mut desktop = Desktop::new(self, backend.current_layout());
         eprintln!("[INFO] retype (Rust v{VERSION}) started on Windows");
         while self.running.load(Ordering::SeqCst) {
             let events = monitor.poll(Duration::from_millis(50));
             for ev in events {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
             }
+            let layout = backend.current_layout();
+            for req in requests.try_iter() {
+                self.apply_command(&req.command);
+                let _ = req.reply.send(self.build_status_json(layout, &backend.keyboard_names()));
+            }
+            desktop.tick(self, layout);
         }
         monitor.close();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_tap_requires_consecutive_presses_and_consumes_the_pair() {
+        let mut last = None;
+        let mut tap = |code| hotkey_pressed("double_rshift", code, &mut last);
+        assert!(!tap(KEY_RIGHTSHIFT));
+        assert!(!tap(KEY_SPACE));
+        assert!(!tap(KEY_RIGHTSHIFT));
+        assert!(tap(KEY_RIGHTSHIFT));
+        assert!(!tap(KEY_RIGHTSHIFT));
+        assert!(hotkey_pressed("pause", crate::keycodes::KEY_PAUSE, &mut last));
+        assert!(!hotkey_pressed("none", crate::keycodes::KEY_PAUSE, &mut last));
     }
 }

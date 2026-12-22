@@ -14,6 +14,7 @@ pub mod linux_io;
 pub mod neural_lm;
 pub mod npy;
 pub mod pii;
+pub mod popup;
 pub mod platform_mac;
 pub mod platform_win;
 pub mod reports;

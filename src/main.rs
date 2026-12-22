@@ -1,5 +1,6 @@
 //! CLI entrypoint for the Rust `retype` binary.
 
+mod gui;
 use std::env;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -18,6 +19,7 @@ fn print_help() {
          \n\
          Usage:\n\
          \x20 retype run                 Run the background daemon in the foreground\n\
+         \x20 retype ui                  Open the Retype dashboard\n\
          \x20 retype test <text>         Dry-run test layout detection and typo fixes offline\n\
          \x20 retype bench               Benchmark startup, detection, and typo latency\n\
          \x20 retype status              Show running daemon status\n\
@@ -183,7 +185,9 @@ fn cmd_status() -> ExitCode {
         }
     }
     println!("Model:        {}", resp["model"].as_str().unwrap_or("?"));
-    println!("Switches:     {}", resp["switch_count"]);
+    println!("This session: {}", resp["switch_count"]);
+    println!("All-time:     {} ({} typos, {} layout switches)",
+        resp["correction_count"], resp["typo_count"], resp["layout_count"]);
     ExitCode::SUCCESS
 }
 
@@ -247,6 +251,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match args[0].as_str() {
+        "ui" | "gui" => match gui::run(args.get(1).is_some_and(|arg| arg == "--popup")) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Cannot open Retype: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "run" => {
             let cfg = Config::load();
             match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
