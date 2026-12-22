@@ -12,7 +12,10 @@ use crate::detector::LanguageDetector;
 use crate::keycodes::{
     is_enter_key, is_non_shift_modifier, is_printable_key, is_reset_key, is_shift_key,
     is_universal_trigger, render_keystrokes, string_to_keystrokes, KeyStroke, Layout,
-    KEY_BACKSPACE, KEY_RIGHTSHIFT,
+    KEY_BACKSPACE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT,
+};
+use crate::reports::{
+    append_report, prepare_report_upload, submit_report_async, FlightRecorder,
 };
 use crate::tray::{TrayController, TrayHandle, TrayState};
 use crate::update_check::{
@@ -79,6 +82,8 @@ pub struct RetypeDaemon {
     held_shift: bool,
     held_non_shift_mod: bool,
     last_rshift_tap: Option<Instant>,
+    last_report_tap: Option<(u16, Instant)>,
+    flight_recorder: FlightRecorder,
     switch_count: u64,
     recent_switches: VecDeque<RecentSwitch>,
     usage_state: Arc<Mutex<UsageState>>,
@@ -112,6 +117,8 @@ impl RetypeDaemon {
             held_shift: false,
             held_non_shift_mod: false,
             last_rshift_tap: None,
+            last_report_tap: None,
+            flight_recorder: FlightRecorder::new(480, 80, 60.0),
             switch_count: 0,
             recent_switches: VecDeque::with_capacity(16),
             usage_state,
@@ -207,13 +214,108 @@ impl RetypeDaemon {
         });
     }
 
+    fn capture_issue_report<B: PlatformBackend>(
+        &mut self,
+        source: &str,
+        note: &str,
+        strip_key: Option<u16>,
+        backend: &mut B,
+    ) {
+        let cur_layout = backend.current_layout();
+        let state = serde_json::json!({
+            "enabled": self.enabled,
+            "minor_typo_correction": self.config.minor_typo_correction,
+            "layout": cur_layout.as_str(),
+            "version": VERSION,
+        });
+        let snap = self.flight_recorder.build_snapshot(
+            source,
+            note,
+            Some(cur_layout.as_str()),
+            state,
+            strip_key,
+            6,
+            None,
+        );
+        match append_report(&snap, None) {
+            Ok(saved) => {
+                let rid = saved["id"].as_u64().unwrap_or(0);
+                let summary = saved["summary"].as_str().unwrap_or("");
+                eprintln!("[INFO] Captured issue report #{rid} ({source}): {summary}");
+                if self.config.report_toast {
+                    backend.notify("retype", &format!("Saved issue #{rid} ({source})"));
+                }
+                if self.config.reporting_enabled {
+                    let prep = prepare_report_upload(
+                        &saved,
+                        true,
+                        &self.config.report_endpoint,
+                        Some(VERSION),
+                        None,
+                    );
+                    if prep.should_upload {
+                        if let Some(payload) = prep.payload {
+                            submit_report_async(payload, prep.endpoint, 5.0, None);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[WARN] Failed to save issue report: {e}");
+            }
+        }
+    }
+
     fn handle_event<B: PlatformBackend>(&mut self, ev: KeyEvent, backend: &mut B) {
         let code = ev.code;
         let val = ev.value;
 
+        // Record into rolling in-memory flight recorder (never touches disk unless report hotkey fires)
+        self.flight_recorder.record_event(
+            code,
+            val,
+            None,
+            self.held_shift,
+            &[],
+            None,
+            false,
+            "",
+        );
+
+        let toggle_code = match self.config.toggle_hotkey.as_str() {
+            "double_rshift" => Some(KEY_RIGHTSHIFT),
+            "double_lshift" => Some(KEY_LEFTSHIFT),
+            "double_rctrl" => Some(KEY_RIGHTCTRL),
+            "double_lctrl" => Some(KEY_LEFTCTRL),
+            "double_ralt" => Some(KEY_RIGHTALT),
+            _ => None,
+        };
+        let report_code = match self.config.report_hotkey.as_str() {
+            "double_rctrl" => Some(KEY_RIGHTCTRL),
+            "double_lctrl" => Some(KEY_LEFTCTRL),
+            "double_rshift" => Some(KEY_RIGHTSHIFT),
+            "double_lshift" => Some(KEY_LEFTSHIFT),
+            "double_ralt" => Some(KEY_RIGHTALT),
+            _ => None,
+        };
+
+        if val == 1 && report_code == Some(code) && self.enabled {
+            let now = Instant::now();
+            if let Some((prev_code, prev_t)) = self.last_report_tap {
+                if prev_code == code && now.duration_since(prev_t) <= Duration::from_millis(380) {
+                    self.last_report_tap = None;
+                    self.capture_issue_report("Double-tap Right Ctrl", "", Some(code), backend);
+                } else {
+                    self.last_report_tap = Some((code, now));
+                }
+            } else {
+                self.last_report_tap = Some((code, now));
+            }
+        }
+
         if is_shift_key(code) {
             self.held_shift = val != 0;
-            if code == KEY_RIGHTSHIFT && val == 1 && self.config.toggle_hotkey == "double_rshift" {
+            if toggle_code == Some(code) && val == 1 {
                 let now = Instant::now();
                 if let Some(prev) = self.last_rshift_tap {
                     if now.duration_since(prev) <= Duration::from_millis(380) {
@@ -233,6 +335,21 @@ impl RetypeDaemon {
         }
         if is_non_shift_modifier(code) {
             self.held_non_shift_mod = val != 0;
+            if toggle_code == Some(code) && val == 1 {
+                let now = Instant::now();
+                if let Some(prev) = self.last_rshift_tap {
+                    if now.duration_since(prev) <= Duration::from_millis(380) {
+                        self.last_rshift_tap = None;
+                        self.enabled = !self.enabled;
+                        self.clear_word();
+                        backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
+                    } else {
+                        self.last_rshift_tap = Some(now);
+                    }
+                } else {
+                    self.last_rshift_tap = Some(now);
+                }
+            }
             self.clear_word();
             backend.forward_raw(code, val);
             return;
