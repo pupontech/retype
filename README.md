@@ -6,22 +6,22 @@
 
 ![retype demo showing instant English-to-Hebrew layout switching (akuo ,usv/ to שלום תודה.), English-only autocorrect (this wroks for yuo to this works for you), and zero false positives on code (const user_id = 42)](docs/demo.gif)
 
-`retype` runs 100% locally in the background using pure-NumPy neural models (**`CharGRU-LM` + `TypoMLP` + `ContextGRU-LM` + `wordfreq`**). It works out of the box in two ways:
+`retype` is a ~3 MB native Rust binary that runs 100% locally in the background with sub-millisecond inference (<1 ms worst-case, ~0.5 ms typical, ~260 ms startup with all indexes pre-warmed). Zero runtime dependencies, no lag spikes, and no cloud calls. It runs small neural models (**`CharGRU-LM` + `TypoMLP` + `ContextGRU-LM` + `wordfreq`**) and works out of the box in two ways:
 
-- **English-only local autocorrect:** If you only have an English keyboard layout installed, `retype` fixes physical keyboard typos, spelling slips, missing spaces, and real-word context errors (`wroks` → `works`, `definately` → `definitely`, `where ware you` → `where are you`) with zero false positives on slang, URLs, and code — without ever switching layouts.
-- **Automatic English ↔ Hebrew layout switching:** If you also have Hebrew installed, `retype` detects wrong-layout typing (`us` ↔ `il`) live mid-word, deletes the mistyped characters, switches your OS layout, and replays the exact physical keystrokes — including mid-sentence bilingual switching and multi-word prefix back-correction.
+- **English-only local autocorrect:** If you only have an English keyboard layout installed, `retype` fixes physical keyboard typos, spelling slips, missing spaces, and real-word context errors (`wroks` → `works`, `definately` → `definitely`, `where ware you` → `where are you`) with zero false positives on slang, URLs, and code, without ever switching layouts.
+- **Automatic English ↔ Hebrew layout switching:** If you also have Hebrew installed, `retype` detects wrong-layout typing (`us` ↔ `il`) live mid-word, deletes the mistyped characters, switches your OS layout, and replays the exact physical keystrokes, including mid-sentence bilingual switching and multi-word prefix back-correction.
 
 ## Security & Privacy
 
-`retype` is MIT open-source and **runs 100% offline during normal typing** (the only network actions are an anonymous once-per-24h read-only version check to `retype.uriv.me/version.json` — disable anytime with `retype updates off`, an explicit `retype update`, or an explicit issue report when you press the report hotkey / run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
+`retype` is MIT open-source and **runs 100% offline during normal typing** (the only network actions are an anonymous once-per-24h read-only version check to `retype.uriv.me/version.json`, which you can disable anytime with `retype updates off`, an explicit `retype update`, or an explicit issue report when you press the report hotkey or run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
 
-See **[SECURITY.md](SECURITY.md)** for full details, including honest per-OS password-field behavior.
+See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-field behavior.
 
 ## Features
 
-- **Local neural language & typing models (pure NumPy, ~1ms):**
-  - Pre-trained **Character-level GRU Language Models** (`models/char_lm_{en,he}.npz`), **Physical Keyboard-Aware `TypoMLP`** (`models/typo_mlp_{en,he}.npz`), and **Bilingual BPE `ContextGRU-LM`** (`models/ctx_lm_{en,he}.npz`, ~2.7 MB total).
-  - Combined with `wordfreq` real multi-corpus Zipf probabilities (Wikipedia, Reddit, Twitter, OpenSubtitles, News, Books, Web).
+- **Native Rust, sub-millisecond inference (<1 ms worst-case):**
+  - Single ~3 MB static-style binary with zero runtime dependencies. Pre-warms both English and Hebrew `SkipBigramIndex` tables at startup (~260 ms) so there are no mid-typing stalls or GC pauses.
+  - Runs pre-trained **Character-level GRU Language Models** (`models/char_lm_{en,he}.npz`), **Physical Keyboard-Aware `TypoMLP`** (`models/typo_mlp_{en,he}.npz`), and **Bilingual BPE `ContextGRU-LM`** (`models/ctx_lm_{en,he}.npz`, ~2.7 MB total), paired with compressed `wordfreq` Zipf tables (`models/wordfreq_{en,he}.bin.gz`).
   - Naturally learns slang, capitalization, layout-specific punctuation (`,`↔`ת`, `.`↔`ץ`, `/`↔`.`, `'`↔`,`, `q`↔`/`, `w`↔`'`), Hebrew final-letter distributions, and typos/OOV names.
 - **Live mid-word, bilingual & `@mention` switching:**
   - Switches live mid-word before you even press Space (`כמובן`, `thanks`, `@grok`), intercepts `Enter` before chat apps send, and preserves Hebrew proclitic prefixes like `ש-worker` or `ב-github`.
@@ -35,23 +35,22 @@ See **[SECURITY.md](SECURITY.md)** for full details, including honest per-OS pas
 - **Fast-typing & rollover safe:** Single-stream `EVIOCGRAB → uinput` pass-through on Linux guarantees zero race conditions even at 200 WPM overlapping rollover.
 - **Cross-platform (Linux, macOS, Windows):**
   - **Linux (GNOME Wayland):** Native `evdev` + `uinput` pass-through + live `IBus` (with USB/Bluetooth keyboard hotplugging).
-  - **macOS:** Native `CoreGraphics` `CGEventTap` + Carbon `TIS` direct input-source switching (`ctypes`, zero extra deps).
-  - **Windows:** Native Win32 `WH_KEYBOARD_LL` + `SendInput` + direct `WM_INPUTLANGCHANGEREQUEST` (`ctypes`, zero extra deps).
+  - **macOS:** Native `CoreGraphics` `CGEventTap` + Carbon `TIS` direct input-source switching (raw FFI, zero extra deps).
+  - **Windows:** Native Win32 `WH_KEYBOARD_LL` + `SendInput` + direct `WM_INPUTLANGCHANGEREQUEST` (raw FFI, zero extra deps).
 
 ## Install
 
-### Download an installer (no terminal required)
+### Download a prebuilt release (no build tools required)
 
-Grab the latest prebuilt installer from **[GitHub Releases](https://github.com/uriva/retype/releases)**:
+Grab the latest native binary from **[GitHub Releases](https://github.com/uriva/retype/releases)**:
 
-- **macOS (Apple Silicon & Intel):** Download `Retype-<version>-macos-arm64.dmg` (Apple Silicon) or `Retype-<version>-macos-x64.dmg` (Intel), open it, and drag **Retype** into **Applications**.
-  - **First-time opening (unsigned early release):** Right-click **Retype** in **Applications** and choose **Open** → **Open**. On macOS Sequoia (15+) or if macOS still blocks it, open **System Settings → Privacy & Security**, scroll down to Security, and click **Open Anyway** (fallback if needed: run `xattr -cr /Applications/Retype.app` in Terminal).
-  - When Retype launches, enable **Accessibility** permission when prompted (Retype guides you from the menu bar). If you use Hebrew layout switching, make sure your Hebrew input source is standard **Hebrew** or **Hebrew - PC** (not Hebrew - QWERTY).
-- **Windows (64-bit):** Download `Retype-Setup-<version>-windows-x64.exe` and double-click to install (no administrator password required).
+- **macOS (Apple Silicon & Intel):** Download `Retype-<version>-macos-arm64.tar.gz` (Apple Silicon) or `Retype-<version>-macos-x64.tar.gz` (Intel), extract it, and run `./retype run`.
+  - **First-time opening (unsigned early release):** If macOS blocks the binary, open **System Settings → Privacy & Security** and click **Allow Anyway** (or run `xattr -cr ./retype`), then enable **Accessibility** permission when prompted. If you use Hebrew layout switching, make sure your Hebrew input source is standard **Hebrew** or **Hebrew - PC** (not Hebrew - QWERTY).
+- **Windows (64-bit):** Download `Retype-<version>-windows-x64.zip`, extract it, and run `retype.exe run` (no administrator password required).
   - **First-time opening (unsigned early release):** If Windows SmartScreen says **"Windows protected your PC"**, click **More info** → **Run anyway**.
-- **Linux (Ubuntu / Debian):** Download `retype_<version>_amd64.deb` and double-click to install via Software Center (or run `sudo apt install ./retype_<version>_amd64.deb`). For other Linux distros, use `retype-<version>-linux-x86_64.tar.gz`.
+- **Linux (x86_64):** Download `retype-<version>-linux-x86_64.tar.gz`, extract it, and run `./retype run`.
 
-### From source (developers)
+### From source (requires Rust / Cargo)
 
 #### Linux (Ubuntu / GNOME Wayland)
 ```bash
@@ -59,7 +58,7 @@ git clone https://github.com/uriva/retype.git
 cd retype
 ./install.sh
 ```
-This sets up a local Python venv (`numpy` + `wordfreq`), installs `~/.local/bin/retype`, adds a `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables `retype.service`.
+This builds the release binary (`cargo build --release`), links `~/.local/bin/retype`, adds a `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables `retype.service`.
 
 #### macOS
 ```bash
@@ -74,10 +73,10 @@ Grant Accessibility permission to your terminal in **System Settings → Privacy
 ```powershell
 git clone https://github.com/uriva/retype.git
 cd retype
-pip install numpy wordfreq
-python -m retype run
+cargo build --release
+.\target\release\retype.exe run
 ```
-No administrator privileges required. (Optional: run `pip install -e .` instead of `pip install numpy wordfreq` to install the `retype` command on your `PATH`.)
+No administrator privileges required.
 
 ## Update
 
@@ -85,20 +84,20 @@ No administrator privileges required. (Optional: run `pip install -e .` instead 
 ```bash
 retype update
 ```
-Pulls the latest commits via `git pull --ff-only`, syncs dependencies if `pyproject.toml` changed, and automatically restarts `retype.service`. Run `retype update --check` to preview available updates without applying them.
+Pulls the latest commits via `git pull --ff-only`, rebuilds the release binary, and automatically restarts `retype.service`. Run `retype update --check` to preview available updates without applying them.
 
 ### macOS
 ```bash
 retype update
 ```
-Pulls the latest commits and syncs dependencies if needed. If `retype run` is currently running, restart it (`Ctrl+C` or menu bar → **Quit**, then `retype run`) to apply the update.
+Pulls the latest commits and rebuilds. If `retype run` is currently running, restart it (`Ctrl+C` or menu bar → **Quit**, then `retype run`) to apply the update.
 
 ### Windows
 ```powershell
 cd retype
-python -m retype update
+.\target\release\retype.exe update
 ```
-(Or simply `retype update` from any folder if installed with `pip install -e .`.) Pulls the latest commits and syncs dependencies if needed; restart your running `python -m retype run` process (`Ctrl+C` or system tray → **Quit**) to apply the update.
+Pulls the latest commits and rebuilds; restart your running `retype.exe run` process (`Ctrl+C` or system tray → **Quit**) to apply the update.
 
 ## CLI Commands
 
@@ -118,26 +117,20 @@ retype restart            # Restart systemd user service (Linux)
 ## Development & Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+cargo test --release
 ```
 
 ### Retraining Models & Adding New Layouts
 
-Retrain the pure-NumPy models from scratch:
-```bash
-pip install torch numpy wordfreq
-python3 -m retype.train_model
-```
-
-To add another keyboard layout (for example Russian, Arabic, or Ukrainian), add its physical keymap table in `retype/keycodes.py`, register its layout code in `retype/config.py` and the OS layout mappers (`retype/gnome_layout.py`, `retype/platform_mac.py`, `retype/platform_win.py`), and train its character/typo/context models via `python3 -m retype.train_model` using `wordfreq`.
+Offline training and export scripts live in `scripts/`. To add another keyboard layout (for example Russian, Arabic, or Ukrainian), add its physical keymap table in `src/keycodes.rs`, register its layout code in `src/config.rs` and the OS layout mappers (`src/linux_io.rs`, `src/platform_mac.rs`, `src/platform_win.rs`), and train its character/typo/context models using the scripts in `scripts/`.
 
 ## Uninstall
 
 ### Linux
 ```bash
 cd retype
-./uninstall.sh          # stops service, removes systemd unit, CLI wrapper, and udev rule
-./uninstall.sh --purge  # also removes ~/.config/retype and .runtime-venv
+./uninstall.sh          # stops service, removes systemd unit, CLI symlink, and udev rule
+./uninstall.sh --purge  # also removes ~/.config/retype
 ```
 Then optionally `rm -rf retype` to remove the cloned repo.
 
@@ -149,7 +142,7 @@ cd retype
 Optionally revoke Accessibility permission for your terminal in **System Settings → Privacy & Security → Accessibility**, and delete the cloned `retype` folder.
 
 ### Windows
-Stop `python -m retype run` (`Ctrl+C`), optionally `pip uninstall numpy wordfreq`, and delete the cloned `retype` folder (plus `%USERPROFILE%\.config\retype` if present).
+Stop `retype.exe run` (`Ctrl+C`) and delete the extracted/cloned `retype` folder (plus `%USERPROFILE%\.config\retype` if present).
 
 ## Landing Page
 

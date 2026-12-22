@@ -1178,7 +1178,7 @@
           <section class="hero">
             <h1>Fix typos and wrong layouts automatically.</h1>
             <p class="sub">
-              100% local desktop autocorrect for Linux, macOS, and Windows. Fixes typos in context while leaving slang and code untouched, and switches English and Hebrew mid-word if you use both.
+              100% local desktop autocorrect for Linux, macOS, and Windows. A ~3 MB native Rust binary with sub-millisecond inference (&lt;1ms per word) that fixes typos in context while leaving slang and code untouched, and switches English and Hebrew mid-word if you use both.
             </p>
             <div class="actions">
               <a
@@ -1275,7 +1275,7 @@
               </div>
 
               <div class="trace-bar mono">
-                <span id="trace-event" class="trace-event">CharGRU-LM · TypoMLP · ContextGRU-LM · 100% local</span>
+                <span id="trace-event" class="trace-event">Rust · CharGRU-LM · TypoMLP · ContextGRU-LM · &lt;1ms · 100% local</span>
                 <span id="trace-badge" class="trace-pill" style="display: none"></span>
               </div>
             </div>
@@ -1315,7 +1315,7 @@
                   </svg>
                   <span class="dl-btn-text">
                     <span class="dl-btn-title">Apple Silicon</span>
-                    <span class="dl-btn-sub mono">macOS .dmg · M1–M4</span>
+                    <span class="dl-btn-sub mono">macOS .tar.gz · M1–M4</span>
                   </span>
                 </a>
                 <a
@@ -1331,14 +1331,14 @@
                   </svg>
                   <span class="dl-btn-text">
                     <span class="dl-btn-title">Intel Mac</span>
-                    <span class="dl-btn-sub mono">macOS .dmg · x64</span>
+                    <span class="dl-btn-sub mono">macOS .tar.gz · x64</span>
                   </span>
                 </a>
               </div>
 
               <div class="dl-disclosure">
                 <p id="first-open-note" class="first-open-note">
-                  Drag <strong>Retype</strong> into <strong>Applications</strong>. Because this early release isn&rsquo;t Apple-signed yet, right-click <strong>Retype</strong> and pick <strong>Open</strong> (on macOS Sequoia, also click <strong>Open Anyway</strong> in <strong>System Settings &rarr; Privacy &amp; Security</strong>), then allow Accessibility.
+                  Extract and run <code>./retype run</code>. Because this early release isn&rsquo;t Apple-signed yet, allow it in <strong>System Settings &rarr; Privacy &amp; Security</strong> (or run <code>xattr -cr ./retype</code>), then allow Accessibility.
                 </p>
                 <div class="trust-line">
                   <span>MIT open source</span>
@@ -1418,7 +1418,7 @@
       </aside>
 
       <footer class="wrap">
-        <span>MIT Open Source · 100% local · Right Shift ×2 to toggle · Linux, macOS &amp; Windows</span>
+        <span>MIT Open Source · Native Rust (&lt;1ms) · 100% local · Right Shift ×2 to toggle · Linux, macOS &amp; Windows</span>
         <div class="footer-links">
           <a
             href="https://github.com/uriva/retype/blob/main/SECURITY.md"
@@ -1490,11 +1490,11 @@
       // Progressive disclosure: interactive highlights
       const FEATURE_DETAILS = {
         typos:
-          'Works out of the box with English alone. Physical keyboard alignment + <code>TypoMLP</code> + <code>ContextGRU-LM</code> fix swaps (<code>wroks</code>), spellings (<code>definately</code>), missing spaces, and real-word slips (<code>where ware you</code>) while leaving slang, URLs, and code untouched.',
+          'Works out of the box with English alone in a ~3 MB native Rust binary (&lt;1ms per word, zero lag spikes). Physical keyboard alignment + <code>TypoMLP</code> + <code>ContextGRU-LM</code> fix swaps (<code>wroks</code>), spellings (<code>definately</code>), missing spaces, and real-word slips (<code>where ware you</code>) while leaving slang, URLs, and code untouched.',
         midword:
           'Have Hebrew installed too? Retype catches wrong-layout words live before Space (<code>akuo</code> → <code>שלום</code>), fixes <code>Enter</code>-sent chat messages, handles <code>@mentions</code>, and keeps prefixes like <code>ש-worker</code> intact.',
         privacy:
-          'Normal typing and autocorrect run 100% locally with zero background network calls or telemetry. Want to help improve retype? By default, nothing leaves your machine unless you double-tap <code>Right Ctrl</code> after a missed correction. You can also opt in to <code>"auto_report_on_edit": true</code> in <code>config.json</code> to auto-capture when you fix text with <code>Left</code>/<code>Right</code> arrow keys + <code>Backspace</code>/<code>Delete</code> (with a notification and 15s cooldown). Either way, offline checks block personal info and secrets before anything uploads (or run <code>retype reporting off</code> to stay local-only). Read <a href="https://github.com/uriva/retype/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;text-underline-offset:2px;">SECURITY.md</a>.',
+          'Normal typing and autocorrect run 100% locally with zero background network calls or telemetry. Want to help improve retype? By default, nothing leaves your machine unless you double-tap <code>Right Ctrl</code> after a missed correction (the taskbar icon spins to confirm). You can also opt in to <code>"auto_report_on_edit": true</code> in <code>config.json</code> to auto-capture when you fix text with <code>Left</code>/<code>Right</code> arrow keys + <code>Backspace</code>/<code>Delete</code> (with a 15s cooldown). Either way, offline checks block personal info and secrets before anything uploads (or run <code>retype reporting off</code> to stay local-only). Read <a href="https://github.com/uriva/retype/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;text-underline-offset:2px;">SECURITY.md</a>.',
         taskbar:
           'Fixes Hebrew <code>Ctrl+c</code> / <code>Ctrl+v</code> chords automatically on Linux, lives in your taskbar/menu bar on every OS, and pauses anytime with double-tap <code>Right Shift</code>.',
       };
@@ -1542,22 +1542,22 @@
             {
               key: "macArm64",
               title: "Apple Silicon",
-              sub: "macOS .dmg · M1–M4",
+              sub: "macOS .tar.gz · M1–M4",
               variant: "primary",
-              match: /^Retype-.*-macos-arm64\.dmg$/i,
+              match: /^Retype-.*-macos-arm64\.tar\.gz$/i,
             },
             {
               key: "macX64",
               title: "Intel Mac",
-              sub: "macOS .dmg · x64",
+              sub: "macOS .tar.gz · x64",
               variant: "secondary",
-              match: /^Retype-.*-macos-x64\.dmg$/i,
+              match: /^Retype-.*-macos-x64\.tar\.gz$/i,
             },
           ],
           firstOpenHtml:
-            "Drag <strong>Retype</strong> into <strong>Applications</strong>. Because this early release isn&rsquo;t Apple-signed yet, right-click <strong>Retype</strong> and pick <strong>Open</strong> (on macOS Sequoia, also click <strong>Open Anyway</strong> in <strong>System Settings &rarr; Privacy &amp; Security</strong>), then allow Accessibility.",
+            "Extract and run <code>./retype run</code>. Because this early release isn&rsquo;t Apple-signed yet, allow it in <strong>System Settings &rarr; Privacy &amp; Security</strong> (or run <code>xattr -cr ./retype</code>), then allow Accessibility.",
           cmd: "git clone https://github.com/uriva/retype.git\ncd retype && ./install.sh\nretype run",
-          note: "Native CoreGraphics + Carbon TIS. Works with English alone or English + Hebrew. Grant Accessibility to Terminal, click Quit & Reopen if prompted, then run retype run again.",
+          note: "Native Rust binary (CoreGraphics + Carbon TIS). Works with English alone or English + Hebrew. Grant Accessibility to Terminal, click Quit & Reopen if prompted, then run retype run again.",
           update: "retype update",
           uninstall: "cd retype && ./uninstall.sh --purge",
         },
@@ -1568,16 +1568,16 @@
             {
               key: "winX64",
               title: "Download for Windows",
-              sub: "Setup .exe · 64-bit · No admin",
+              sub: "Portable .zip · 64-bit · No admin",
               variant: "primary",
-              match: /^Retype-Setup-.*-windows-x64\.exe$/i,
+              match: /^Retype-.*-windows-x64\.zip$/i,
             },
           ],
           firstOpenHtml:
-            "Double-click the installer to set up Retype (no admin password needed). Because this early release isn&rsquo;t signed yet, if Windows shows <strong>&ldquo;Windows protected your PC&rdquo;</strong>, click <strong>More info &rarr; Run anyway</strong>.",
-          cmd: "git clone https://github.com/uriva/retype.git\ncd retype\npip install numpy wordfreq\npython -m retype run",
-          note: "Native Win32 hook + SendInput + direct HKL layout switch. Works with English alone or English + Hebrew. No admin privileges required.",
-          update: "cd retype && python -m retype update",
+            "Extract and run <code>retype.exe run</code> (no admin password needed). Because this early release isn&rsquo;t signed yet, if Windows shows <strong>&ldquo;Windows protected your PC&rdquo;</strong>, click <strong>More info &rarr; Run anyway</strong>.",
+          cmd: "git clone https://github.com/uriva/retype.git\ncd retype\ncargo build --release\n.\\target\\release\\retype.exe run",
+          note: "Native Rust binary (Win32 hook + SendInput + direct HKL layout switch). Works with English alone or English + Hebrew. No admin privileges required.",
+          update: "cd retype && .\\target\\release\\retype.exe update",
           uninstall: "rmdir /s /q retype",
         },
         linux: {
@@ -1585,24 +1585,17 @@
           sourceLabel: "Linux (Terminal)",
           buttons: [
             {
-              key: "linuxDeb",
-              title: "Ubuntu / Debian",
-              sub: ".deb package · amd64",
-              variant: "primary",
-              match: /^retype_.*_amd64\.deb$/i,
-            },
-            {
               key: "linuxTar",
-              title: "Other Linux",
+              title: "Download for Linux",
               sub: "Portable .tar.gz · x86_64",
-              variant: "secondary",
+              variant: "primary",
               match: /^retype-.*-linux-x86_64\.tar\.gz$/i,
             },
           ],
           firstOpenHtml:
-            "Double-click the <code>.deb</code> to install via Software Center, or run <code>sudo apt install ./retype_*.deb</code>. Works on Ubuntu and GNOME Wayland with English alone or English + Hebrew.",
+            "Extract and run <code>./retype run</code>, or clone and run <code>./install.sh</code> for the systemd user service and udev rule. Works on Ubuntu and GNOME Wayland with English alone or English + Hebrew.",
           cmd: "git clone https://github.com/uriva/retype.git\ncd retype && ./install.sh",
-          note: "Ubuntu / GNOME Wayland (evdev + uinput + IBus). Works with English alone or English + Hebrew. Installs systemd user service and udev rule, no logout needed.",
+          note: "Native Rust binary (evdev + uinput + IBus). Works with English alone or English + Hebrew. Installs systemd user service and udev rule, no logout needed.",
           update: "retype update",
           uninstall: "cd retype && ./uninstall.sh --purge",
         },
