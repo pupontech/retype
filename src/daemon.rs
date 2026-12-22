@@ -99,6 +99,9 @@ pub struct RetypeDaemon {
     suppressed_typos: FxHashSet<(String, String)>,
     last_rshift_tap: Option<Instant>,
     last_report_tap: Option<(u16, Instant)>,
+    edit_report_armed_at: Option<Instant>,
+    last_auto_report_at: Option<Instant>,
+    pending_tray_shake: bool,
     flight_recorder: FlightRecorder,
     switch_count: u64,
     recent_switches: VecDeque<RecentSwitch>,
@@ -144,6 +147,9 @@ impl RetypeDaemon {
             suppressed_typos: FxHashSet::default(),
             last_rshift_tap: None,
             last_report_tap: None,
+            edit_report_armed_at: None,
+            last_auto_report_at: None,
+            pending_tray_shake: false,
             flight_recorder: FlightRecorder::new(480, 80, 60.0),
             switch_count: 0,
             recent_switches: VecDeque::with_capacity(16),
@@ -408,9 +414,8 @@ impl RetypeDaemon {
                 let rid = saved["id"].as_u64().unwrap_or(0);
                 let summary = saved["summary"].as_str().unwrap_or("");
                 eprintln!("[INFO] Captured issue report #{rid} ({source}): {summary}");
-                if self.config.report_toast {
-                    backend.notify("retype", &format!("Saved issue #{rid} ({source})"));
-                }
+                // Shake the taskbar icon instead of firing a desktop toast (works even in DND/fullscreen)
+                self.pending_tray_shake = true;
                 if self.config.reporting_enabled {
                     let prep = prepare_report_upload(
                         &saved,
@@ -601,6 +606,23 @@ impl RetypeDaemon {
         }
 
         if code == KEY_BACKSPACE {
+            // Auto-report on arrow-key + Backspace edit (when enabled in config)
+            if self.config.auto_report_on_edit {
+                if let Some(armed_t) = self.edit_report_armed_at {
+                    if armed_t.elapsed() <= Duration::from_secs(6) {
+                        let cooldown_ok = self
+                            .last_auto_report_at
+                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(15));
+                        if cooldown_ok {
+                            self.edit_report_armed_at = None;
+                            self.last_auto_report_at = Some(Instant::now());
+                            self.capture_issue_report("Auto (arrow-key edit)", "", None, backend);
+                        }
+                    } else {
+                        self.edit_report_armed_at = None;
+                    }
+                }
+            }
             if let Some((ref from_w, ref to_w, t)) = self.last_typo_fix {
                 if t.elapsed() <= Duration::from_secs(4) {
                     self.typo_bs_count = self.typo_bs_count.saturating_add(1);
@@ -884,6 +906,24 @@ impl RetypeDaemon {
         }
 
         if is_reset_key(code) {
+            if self.config.auto_report_on_edit
+                && matches!(
+                    code,
+                    crate::keycodes::KEY_LEFT | crate::keycodes::KEY_RIGHT | crate::keycodes::KEY_UP | crate::keycodes::KEY_DOWN
+                )
+            {
+                self.edit_report_armed_at = Some(Instant::now());
+            } else if code == crate::keycodes::KEY_DELETE && self.config.auto_report_on_edit {
+                if let Some(armed_t) = self.edit_report_armed_at {
+                    if armed_t.elapsed() <= Duration::from_secs(6)
+                        && self.last_auto_report_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(15))
+                    {
+                        self.edit_report_armed_at = None;
+                        self.last_auto_report_at = Some(Instant::now());
+                        self.capture_issue_report("Auto (arrow-key edit)", "", None, backend);
+                    }
+                }
+            }
             self.clear_word();
             self.prev_words.clear();
             self.prev_word_entry = None;
@@ -1198,6 +1238,12 @@ impl RetypeDaemon {
                 for ev in events {
                     self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
                     tray_enabled_flag.store(self.enabled, Ordering::SeqCst);
+                    if self.pending_tray_shake {
+                        self.pending_tray_shake = false;
+                        if let Some(ref mut t) = tray {
+                            t.shake();
+                        }
+                    }
                 }
             }
             if ipc_ready {

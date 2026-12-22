@@ -290,6 +290,23 @@ pub fn render_icon_rgba(active: bool, size: usize) -> Vec<u8> {
     buf
 }
 
+/// Shift an RGBA icon horizontally by `dx` pixels (for snappy taskbar shake feedback).
+pub fn shift_rgba_x(rgba: &[u8], size: usize, dx: isize) -> Vec<u8> {
+    let mut out = vec![0u8; size * size * 4];
+    let sz = size as isize;
+    for y in 0..sz {
+        for x in 0..sz {
+            let sx = x - dx;
+            if sx >= 0 && sx < sz {
+                let src_idx = ((y * sz + sx) * 4) as usize;
+                let dst_idx = ((y * sz + x) * 4) as usize;
+                out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+            }
+        }
+    }
+    out
+}
+
 /// Convert RGBA byte buffer to big-endian ARGB32 (Linux StatusNotifierItem `IconPixmap` format).
 pub fn rgba_to_argb_network(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
@@ -493,6 +510,7 @@ pub trait TrayBackend: Send {
     fn start(&mut self) -> bool;
     fn refresh(&mut self);
     fn show_notification(&mut self, title: &str, message: &str) -> bool;
+    fn shake(&mut self) {}
     fn pump(&mut self);
     fn stop(&mut self);
 }
@@ -526,6 +544,10 @@ mod linux_tray {
         ctrl: Arc<TrayController>,
         icons_active: Vec<ksni::Icon>,
         icons_paused: Vec<ksni::Icon>,
+        icons_shake_left: Vec<ksni::Icon>,
+        icons_shake_right: Vec<ksni::Icon>,
+        /// 0 = normal, 1 = shake left, 2 = shake right
+        shake_frame: u8,
     }
 
     impl ksni::Tray for KsniRetypeTray {
@@ -542,10 +564,16 @@ mod linux_tray {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            if (self.ctrl.get_state)().enabled {
-                self.icons_active.clone()
-            } else {
-                self.icons_paused.clone()
+            match self.shake_frame {
+                1 => self.icons_shake_left.clone(),
+                2 => self.icons_shake_right.clone(),
+                _ => {
+                    if (self.ctrl.get_state)().enabled {
+                        self.icons_active.clone()
+                    } else {
+                        self.icons_paused.clone()
+                    }
+                }
             }
         }
 
@@ -708,10 +736,37 @@ mod linux_tray {
                     data: data.clone(),
                 })
                 .collect();
+            let shake_left: Vec<ksni::Icon> = LINUX_ICON_SIZES
+                .iter()
+                .map(|&sz| {
+                    let dx = -((sz as isize) / 8).max(2);
+                    let shifted = shift_rgba_x(&render_icon_rgba(true, sz), sz, dx);
+                    ksni::Icon {
+                        width: sz as i32,
+                        height: sz as i32,
+                        data: rgba_to_argb_network(&shifted),
+                    }
+                })
+                .collect();
+            let shake_right: Vec<ksni::Icon> = LINUX_ICON_SIZES
+                .iter()
+                .map(|&sz| {
+                    let dx = ((sz as isize) / 8).max(2);
+                    let shifted = shift_rgba_x(&render_icon_rgba(true, sz), sz, dx);
+                    ksni::Icon {
+                        width: sz as i32,
+                        height: sz as i32,
+                        data: rgba_to_argb_network(&shifted),
+                    }
+                })
+                .collect();
             let tray = KsniRetypeTray {
                 ctrl: Arc::clone(&self.ctrl),
                 icons_active: active_icons,
                 icons_paused: paused_icons,
+                icons_shake_left: shake_left,
+                icons_shake_right: shake_right,
+                shake_frame: 0,
             };
             use ksni::blocking::TrayMethods;
             match tray.spawn() {
@@ -764,6 +819,20 @@ mod linux_tray {
                 ])
                 .spawn()
                 .is_ok()
+        }
+
+        fn shake(&mut self) {
+            if let Some(ref h) = self.ksni_handle {
+                let handle = h.clone();
+                std::thread::spawn(move || {
+                    for frame in [1u8, 2, 1, 2, 1, 0] {
+                        handle.update(move |t| t.shake_frame = frame);
+                        if frame != 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(55));
+                        }
+                    }
+                });
+            }
         }
 
         fn pump(&mut self) {}
@@ -1823,6 +1892,20 @@ mod win_tray {
             true
         }
 
+        fn shake(&mut self) {
+            if let Some(ref h) = self.ksni_handle {
+                let handle = h.clone();
+                std::thread::spawn(move || {
+                    for frame in [1u8, 2, 1, 2, 1, 0] {
+                        handle.update(move |t| t.shake_frame = frame);
+                        if frame != 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(55));
+                        }
+                    }
+                });
+            }
+        }
+
         fn pump(&mut self) {}
 
         fn stop(&mut self) {
@@ -1903,6 +1986,10 @@ impl TrayHandle {
 
     pub fn show_notification(&mut self, title: &str, message: &str) -> bool {
         self.backend.show_notification(title, message)
+    }
+
+    pub fn shake(&mut self) {
+        self.backend.shake();
     }
 
     pub fn pump(&mut self) {
