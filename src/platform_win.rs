@@ -17,6 +17,7 @@ use crate::keycodes::*;
 
 const VK_LSHIFT: u16 = 0xA0;
 const VK_RSHIFT: u16 = 0xA1;
+const VK_RETURN: u16 = 0x0D;
 /// Unicode text injected with `KEYEVENTF_UNICODE`; not a physical key.
 const VK_PACKET: u16 = 0xE7;
 
@@ -119,6 +120,12 @@ pub struct HookState {
     /// Taken from `held` and being re-sent, so possibly not in the app yet.
     replaying: Vec<RawKey>,
     hold_until: Option<Instant>,
+    /// The last key typed was part of a word.
+    word_open: bool,
+    /// The Enter that ended a word is being kept from the app: an app that sends on Enter
+    /// would otherwise send the word before it could be corrected. The daemon already has
+    /// the event, so the re-sent key isn't queued again.
+    enter_withheld: bool,
 }
 
 impl HookState {
@@ -129,6 +136,8 @@ impl HookState {
             held: Vec::with_capacity(128),
             replaying: Vec::with_capacity(128),
             hold_until: None,
+            word_open: false,
+            enter_withheld: false,
         }
     }
 
@@ -140,12 +149,39 @@ impl HookState {
                 self.held.push(key);
                 return true;
             }
+            KeySource::Typing if key.vk == VK_RETURN && !key.up && self.word_open && self.held.is_empty() => {
+                self.word_open = false;
+                self.enter_withheld = true;
+                self.hold_until = Some(now + MAX_HOLD);
+                self.held.push(key);
+                self.queue.push_back(WinKeyEvent { code: KEY_ENTER, value: 1 });
+                return true;
+            }
+            KeySource::Replayed if key.vk == VK_RETURN && !key.up && self.enter_withheld => {
+                self.enter_withheld = false;
+                return false;
+            }
             _ => {}
         }
         if let Some(code) = vk_to_evdev(key.vk) {
+            if !key.up && !is_shift_key(code) && !is_non_shift_modifier(code) {
+                self.word_open = is_printable_key(code);
+            }
             self.queue.push_back(WinKeyEvent { code, value: i32::from(!key.up) });
         }
         false
+    }
+
+    /// True while the Enter that ended the current word hasn't reached the app. Restarts the
+    /// time limit, so the caller has a full hold to correct the word in.
+    pub fn trigger_withheld(&mut self, now: Instant) -> bool {
+        let withheld = self.enter_withheld
+            && self.is_holding(now)
+            && self.held.first().is_some_and(|k| k.vk == VK_RETURN && !k.up);
+        if withheld {
+            self.hold_until = Some(now + MAX_HOLD);
+        }
+        withheld
     }
 
     fn must_wait(&self, key: RawKey, now: Instant) -> bool {
@@ -754,13 +790,14 @@ mod imp {
         let now = Instant::now();
         let mut state = shared.state();
         let swallow = state.on_key(key, source, now);
-        if swallow && state.held.len() == 1 {
+        let first_held = swallow && state.held.len() == 1;
+        let left = state.hold_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        drop(state);
+        // A withheld Enter is both swallowed and queued, so the daemon is always woken.
+        shared.cv.notify_one();
+        if first_held {
             // Make sure the key comes back even if nobody ends the hold.
-            let left = state.hold_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
-            drop(state);
             unsafe { SetTimer(ptr::null_mut(), 0, left.as_millis() as UINT + 20, ptr::null()) };
-        } else if !swallow {
-            shared.cv.notify_one();
         }
         swallow
     }
@@ -960,6 +997,10 @@ mod imp {
             !self.queue_mouse_clicks() && self.shared.state().is_holding(Instant::now())
         }
 
+        pub fn trigger_withheld(&mut self) -> bool {
+            self.shared.state().trigger_withheld(Instant::now())
+        }
+
         /// Drop the `count` oldest queued events.
         pub fn discard(&mut self, count: usize) {
             self.shared.state().queue.drain(..count);
@@ -1132,6 +1173,10 @@ mod imp {
         pub fn discard(&mut self, _count: usize) {}
 
         pub fn end_hold(&mut self) {}
+
+        pub fn trigger_withheld(&mut self) -> bool {
+            false
+        }
 
         pub fn close(&mut self) {}
     }
@@ -1307,6 +1352,43 @@ mod tests {
         let typed = [down(A), up(VK_LSHIFT), up(A)];
         assert!(typed.iter().all(|&k| hook.on_key(k, KeySource::Typing, now)));
         assert_eq!(hook.next_replay(), typed);
+    }
+
+    #[test]
+    fn enter_after_a_word_waits_for_the_daemon() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        // Not after a space: there is no word to correct.
+        hook.on_key(down(0x20), KeySource::Typing, now);
+        assert!(!hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+        assert!(!hook.trigger_withheld(now));
+        hook.queue.clear();
+
+        hook.on_key(down(A), KeySource::Typing, now);
+        hook.on_key(down(VK_LSHIFT), KeySource::Typing, now);
+        assert!(hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+        assert!(hook.on_key(up(VK_RETURN), KeySource::Typing, now));
+        assert!(hook.on_key(down(B), KeySource::Typing, now));
+        // The daemon hears about Enter once, now, and not about the keys behind it.
+        let queued: Vec<_> = hook.queue.iter().map(|e| (e.code, e.value)).collect();
+        assert_eq!(queued, [(KEY_A, 1), (KEY_LEFTSHIFT, 1), (KEY_ENTER, 1)]);
+        assert!(hook.trigger_withheld(now));
+
+        assert_eq!(hook.next_replay(), [down(VK_RETURN), up(VK_RETURN), down(B)]);
+        assert!(!hook.trigger_withheld(now));
+        for key in [down(VK_RETURN), up(VK_RETURN), down(B)] {
+            assert!(!hook.on_key(key, KeySource::Replayed, now));
+        }
+        let queued: Vec<_> = hook.queue.iter().skip(3).map(|e| (e.code, e.value)).collect();
+        assert_eq!(queued, [(KEY_ENTER, 0), (KEY_B, 1)]);
+    }
+
+    #[test]
+    fn a_withheld_enter_comes_back_when_time_runs_out() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.on_key(down(A), KeySource::Typing, now);
+        assert!(hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+        assert!(!hook.trigger_withheld(now + MAX_HOLD));
+        assert_eq!(hook.next_replay(), [down(VK_RETURN)]);
     }
 
     #[test]
