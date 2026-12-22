@@ -48,6 +48,20 @@ trait PlatformBackend {
     fn release_all_held(&mut self) -> Vec<u16>;
     fn send_backspaces(&mut self, count: usize);
     fn send_keystrokes(&mut self, keys: &[KeyStroke]);
+    /// If supported (Windows passive hook), atomically send `backspaces` + `keys` in a single
+    /// non-interleavable OS input call (`SendInput`). When `trigger` is `Some(t)`, deletes the
+    /// already-delivered trigger key too and re-sends it at the end of the batch.
+    fn replace_batch(
+        &mut self,
+        _backspaces: usize,
+        _keys: &[KeyStroke],
+        _trigger: Option<KeyStroke>,
+    ) -> Option<bool> {
+        None
+    }
+    fn supports_batch_replace(&self) -> bool {
+        false
+    }
     fn notify(&self, title: &str, message: &str);
     fn keyboard_names(&self) -> Vec<String>;
 }
@@ -741,26 +755,43 @@ impl RetypeDaemon {
                         + keys.len();
                     // Release all held keys (fast-typing rollover!) so uinput doesn't ignore
                     // re-pressing a key that is still physically held down (e.g. 'yes' -> 'ye').
-                    let released = backend.release_all_held();
-                    let held_mods: Vec<u16> = released
-                        .into_iter()
-                        .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
-                        .collect();
-                    thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
-                    backend.send_backspaces(total_bs);
-                    backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
-                    for (pk, pt) in &back_prefix {
-                        backend.send_keystrokes(pk);
-                        backend.send_keystrokes(&[*pt]);
+                    if backend.supports_batch_replace() {
+                        // On Windows, confirm layout switch BEFORE deleting so a failed switch
+                        // leaves the original text intact, then send the entire edit atomically.
+                        if !backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms) {
+                            self.prev_ambig_words.clear();
+                            self.clear_word();
+                            return;
+                        }
+                        let mut batch_keys = Vec::with_capacity(total_bs);
+                        for (pk, pt) in &back_prefix {
+                            batch_keys.extend_from_slice(pk);
+                            batch_keys.push(*pt);
+                        }
+                        batch_keys.extend_from_slice(&keys);
+                        backend.replace_batch(total_bs, &batch_keys, Some(trigger_ks));
+                    } else {
+                        let released = backend.release_all_held();
+                        let held_mods: Vec<u16> = released
+                            .into_iter()
+                            .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                            .collect();
+                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                        backend.send_backspaces(total_bs);
+                        backend.switch_layout(dec.to_layout, self.config.switch_timeout_ms);
+                        for (pk, pt) in &back_prefix {
+                            backend.send_keystrokes(pk);
+                            backend.send_keystrokes(&[*pt]);
+                        }
+                        backend.send_keystrokes(&keys);
+                        for &mc in &held_mods {
+                            backend.forward_raw(mc, 1);
+                        }
+                        if !held_mods.is_empty() {
+                            thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                        }
+                        backend.forward_raw(trigger_ks.code, 1);
                     }
-                    backend.send_keystrokes(&keys);
-                    for &mc in &held_mods {
-                        backend.forward_raw(mc, 1);
-                    }
-                    if !held_mods.is_empty() {
-                        thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
-                    }
-                    backend.forward_raw(trigger_ks.code, 1);
                     self.record_switch(
                         dec.from_layout,
                         dec.to_layout,
@@ -815,21 +846,23 @@ impl RetypeDaemon {
                                 if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                                     if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                                         let del_len = prev_keys.len() + 1 + self.word_buf.len();
-                                        let released = backend.release_all_held();
-                                        let held_mods: Vec<u16> = released
-                                            .into_iter()
-                                            .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
-                                            .collect();
-                                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
-                                        backend.send_backspaces(del_len);
-                                        backend.send_keystrokes(&new_keys);
-                                        for &mc in &held_mods {
-                                            backend.forward_raw(mc, 1);
+                                        if backend.replace_batch(del_len, &new_keys, Some(trigger_ks)).is_none() {
+                                            let released = backend.release_all_held();
+                                            let held_mods: Vec<u16> = released
+                                                .into_iter()
+                                                .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                                .collect();
+                                            thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                            backend.send_backspaces(del_len);
+                                            backend.send_keystrokes(&new_keys);
+                                            for &mc in &held_mods {
+                                                backend.forward_raw(mc, 1);
+                                            }
+                                            if !held_mods.is_empty() {
+                                                thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                            }
+                                            backend.forward_raw(trigger_ks.code, 1);
                                         }
-                                        if !held_mods.is_empty() {
-                                            thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
-                                        }
-                                        backend.forward_raw(trigger_ks.code, 1);
                                         self.record_switch(cur_layout, cur_layout, &td.from_text, &td.to_text, &td.reason);
                                         self.last_typo_fix = Some((td.from_text.clone(), td.to_text.clone(), Instant::now()));
                                         self.typo_bs_count = 0;
@@ -855,21 +888,23 @@ impl RetypeDaemon {
                                         self.word_buf.len()
                                     };
                                     if let Some(new_keys) = string_to_keystrokes(&replace_str, cur_layout) {
-                                        let released = backend.release_all_held();
-                                        let held_mods: Vec<u16> = released
-                                            .into_iter()
-                                            .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
-                                            .collect();
-                                        thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
-                                        backend.send_backspaces(del_len);
-                                        backend.send_keystrokes(&new_keys);
-                                        for &mc in &held_mods {
-                                            backend.forward_raw(mc, 1);
+                                        if backend.replace_batch(del_len, &new_keys, Some(trigger_ks)).is_none() {
+                                            let released = backend.release_all_held();
+                                            let held_mods: Vec<u16> = released
+                                                .into_iter()
+                                                .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                                .collect();
+                                            thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                            backend.send_backspaces(del_len);
+                                            backend.send_keystrokes(&new_keys);
+                                            for &mc in &held_mods {
+                                                backend.forward_raw(mc, 1);
+                                            }
+                                            if !held_mods.is_empty() {
+                                                thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                            }
+                                            backend.forward_raw(trigger_ks.code, 1);
                                         }
-                                        if !held_mods.is_empty() {
-                                            thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
-                                        }
-                                        backend.forward_raw(trigger_ks.code, 1);
                                         self.record_switch(cur_layout, cur_layout, &td.from_text, &td.to_text, &td.reason);
                                         self.last_typo_fix = Some((td.from_text.clone(), td.to_text.clone(), Instant::now()));
                                         self.typo_bs_count = 0;
@@ -899,21 +934,23 @@ impl RetypeDaemon {
                         if !self.suppressed_typos.contains(&(td.from_text.clone(), td.to_text.clone())) {
                             if let Some(new_keys) = string_to_keystrokes(&td.to_text, cur_layout) {
                                 let old_len = self.word_buf.len();
-                                let released = backend.release_all_held();
-                                let held_mods: Vec<u16> = released
-                                    .into_iter()
-                                    .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
-                                    .collect();
-                                thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
-                                backend.send_backspaces(old_len);
-                                backend.send_keystrokes(&new_keys);
-                                for &mc in &held_mods {
-                                    backend.forward_raw(mc, 1);
+                                if backend.replace_batch(old_len, &new_keys, Some(trigger_ks)).is_none() {
+                                    let released = backend.release_all_held();
+                                    let held_mods: Vec<u16> = released
+                                        .into_iter()
+                                        .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                                        .collect();
+                                    thread::sleep(Duration::from_secs_f64(self.config.pre_delete_settle_ms / 1000.0));
+                                    backend.send_backspaces(old_len);
+                                    backend.send_keystrokes(&new_keys);
+                                    for &mc in &held_mods {
+                                        backend.forward_raw(mc, 1);
+                                    }
+                                    if !held_mods.is_empty() {
+                                        thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
+                                    }
+                                    backend.forward_raw(trigger_ks.code, 1);
                                 }
-                                if !held_mods.is_empty() {
-                                    thread::sleep(Duration::from_secs_f64((self.config.key_delay_ms / 1000.0).max(0.002)));
-                                }
-                                backend.forward_raw(trigger_ks.code, 1);
                                 self.record_switch(
                                     cur_layout,
                                     cur_layout,
@@ -1413,6 +1450,24 @@ impl RetypeDaemon {
             }
             fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
                 self.vkbd.replay_keystrokes(keys);
+            }
+            fn replace_batch(
+                &mut self,
+                backspaces: usize,
+                keys: &[KeyStroke],
+                trigger: Option<KeyStroke>,
+            ) -> Option<bool> {
+                if let Some(trig) = trigger {
+                    let mut all = Vec::with_capacity(keys.len() + 1);
+                    all.extend_from_slice(keys);
+                    all.push(trig);
+                    Some(self.vkbd.replace_batch(backspaces + 1, &all))
+                } else {
+                    Some(self.vkbd.replace_batch(backspaces, keys))
+                }
+            }
+            fn supports_batch_replace(&self) -> bool {
+                true
             }
             fn notify(&self, _title: &str, message: &str) {
                 eprintln!("[NOTIFY] {message}");

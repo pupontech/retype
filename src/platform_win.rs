@@ -13,6 +13,33 @@ use std::time::{Duration, Instant};
 
 use crate::keycodes::*;
 
+/// Build the exact ordered `(vk, is_key_up)` sequence for a non-interleavable
+/// Windows `SendInput` batch: `backspaces` taps of `VK_BACK`, followed by `keys`
+/// with minimal `VK_LSHIFT` press/release transitions.
+pub fn build_replace_batch_vks(backspaces: usize, keys: &[KeyStroke]) -> Option<Vec<(u16, bool)>> {
+    let bs_vk = evdev_to_vk(KEY_BACKSPACE)?;
+    let lshift_vk = evdev_to_vk(KEY_LEFTSHIFT)?;
+    let mut seq = Vec::with_capacity(backspaces * 2 + keys.len() * 3 + 1);
+    for _ in 0..backspaces {
+        seq.push((bs_vk, false));
+        seq.push((bs_vk, true));
+    }
+    let mut shifted = false;
+    for ks in keys {
+        let vk = evdev_to_vk(ks.code)?;
+        if shifted != ks.shift {
+            seq.push((lshift_vk, shifted));
+            shifted = ks.shift;
+        }
+        seq.push((vk, false));
+        seq.push((vk, true));
+    }
+    if shifted {
+        seq.push((lshift_vk, true));
+    }
+    Some(seq)
+}
+
 /// Named Win32 mutex used to enforce a single desktop Retype instance on Windows.
 pub const WINDOWS_SINGLE_INSTANCE_MUTEX: &str = r"Local\RetypeSingleInstanceMutex";
 
@@ -782,10 +809,42 @@ mod imp {
             }
         }
 
-        pub fn send_backspaces(&self, count: usize) {
-            for _ in 0..count {
-                self.tap(KEY_BACKSPACE, None);
+        /// Send `backspaces` + `keys` as one non-interleavable Win32 `SendInput` sequence
+        /// so fast typing cannot interleave letters into the middle of a correction.
+        pub fn replace_batch(&self, backspaces: usize, keys: &[KeyStroke]) -> bool {
+            let Some(seq) = build_replace_batch_vks(backspaces, keys) else {
+                return false;
+            };
+            if seq.is_empty() {
+                return true;
             }
+            let inputs: Vec<INPUT> = seq
+                .into_iter()
+                .map(|(vk, key_up)| INPUT {
+                    input_type: INPUT_KEYBOARD,
+                    u: INPUT_UNION {
+                        ki: KEYBDINPUT {
+                            w_vk: vk,
+                            w_scan: 0,
+                            dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                })
+                .collect();
+            let sent = unsafe {
+                SendInput(
+                    inputs.len() as UINT,
+                    inputs.as_ptr(),
+                    mem::size_of::<INPUT>() as i32,
+                )
+            };
+            sent as usize == inputs.len()
+        }
+
+        pub fn send_backspaces(&self, count: usize) {
+            self.replace_batch(count, &[]);
         }
 
         pub fn send_switch_layout(&self, _method: &str) {
@@ -793,26 +852,7 @@ mod imp {
         }
 
         pub fn replay_keystrokes(&self, keys: &[KeyStroke]) {
-            let Some(lshift_vk) = evdev_to_vk(KEY_LEFTSHIFT) else {
-                return;
-            };
-            let mod_delay = self.key_delay.max(Duration::from_millis(2));
-            let mut shift_held = false;
-            for ks in keys {
-                if ks.shift && !shift_held {
-                    self.send_vk(lshift_vk, false);
-                    thread::sleep(mod_delay);
-                    shift_held = true;
-                } else if !ks.shift && shift_held {
-                    self.send_vk(lshift_vk, true);
-                    thread::sleep(mod_delay);
-                    shift_held = false;
-                }
-                self.tap(ks.code, None);
-            }
-            if shift_held {
-                self.send_vk(lshift_vk, true);
-            }
+            self.replace_batch(0, keys);
         }
 
         pub fn close(&mut self) {}
@@ -940,6 +980,10 @@ mod imp {
 
         pub fn tap(&self, _evdev_code: u16, _delay: Option<Duration>) {}
 
+        pub fn replace_batch(&self, _backspaces: usize, _keys: &[KeyStroke]) -> bool {
+            false
+        }
+
         pub fn send_backspaces(&self, _count: usize) {}
 
         pub fn send_switch_layout(&self, _method: &str) {}
@@ -994,5 +1038,18 @@ mod tests {
         assert_eq!(hkl_to_layout(0x0409_0409), Some(Layout::Us));
         assert_eq!(hkl_to_layout(0x040D_040D), Some(Layout::Il));
         assert_eq!(hkl_to_layout(0x040C_040C), None); // French
+    }
+
+    #[test]
+    fn replace_batch_sequence_order_and_shift_transitions() {
+        let seq = build_replace_batch_vks(
+            1,
+            &[KeyStroke::new(KEY_A, true), KeyStroke::new(KEY_SPACE, false)],
+        )
+        .expect("valid batch");
+        let vks: Vec<u16> = seq.iter().map(|&(vk, _)| vk).collect();
+        let ups: Vec<bool> = seq.iter().map(|&(_, up)| up).collect();
+        assert_eq!(vks, vec![0x08, 0x08, 0xA0, 0x41, 0x41, 0xA0, 0x20, 0x20]);
+        assert_eq!(ups, vec![false, true, false, false, true, true, false, true]);
     }
 }
