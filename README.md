@@ -4,6 +4,8 @@
 
 **Live demo & docs:** [retype.uriv.me](https://retype.uriv.me) · **Privacy & trust:** [SECURITY.md](SECURITY.md)
 
+**Works alone or with Cotabby.** Retype needs nothing else. If you also run [Cotabby for Windows](https://github.com/pupontech/cotabby-windows) for writing suggestions, the two don't overlap: Cotabby 0.9.1 or later stops its own typo fixes & layout switching while Retype is running, so each word is fixed once, by Retype.
+
 ![retype demo showing instant English-to-Hebrew layout switching (akuo ,usv/ to שלום תודה.), English-only autocorrect (this wroks for yuo to this works for you), and zero false positives on code (const user_id = 42)](docs/demo.gif)
 
 `retype` is a native Rust application that runs 100% locally in the background with sub-millisecond inference (<1 ms worst-case, ~0.5 ms typical, ~260 ms startup with all indexes pre-warmed). It runs small neural models (**`CharGRU-LM` + `TypoMLP` + `ContextGRU-LM` + `wordfreq`**) and works out of the box in two ways:
