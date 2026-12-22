@@ -11,6 +11,7 @@ Combines:
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -328,15 +329,37 @@ class NoisyChannelTypoEngine:
         self.lang = "en" if layout == "us" else "he"
         self.char_lm = char_lm
         self._index: Optional[SkipBigramIndex] = None
+        self._index_lock = threading.Lock()
         self.scorer: Optional[NeuralTypoScorer] = (
             NeuralTypoScorer(mlp_path) if (mlp_path is not None and mlp_path.exists()) else None
         )
 
     @property
     def index(self) -> SkipBigramIndex:
-        if self._index is None:
-            self._index = SkipBigramIndex(self.layout)
-        return self._index
+        idx = self._index
+        if idx is not None:
+            return idx
+        with self._index_lock:
+            if self._index is None:
+                self._index = SkipBigramIndex(self.layout)
+            return self._index
+
+    def warm_index_async(self) -> None:
+        """Build SkipBigramIndex in a background thread so the first typo never stalls typing."""
+        if self._index is not None:
+            return
+
+        def _warm() -> None:
+            try:
+                _ = self.index
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_warm,
+            daemon=True,
+            name=f"retype-warm-index-{self.layout}",
+        ).start()
 
     def retrieve_and_align(
         self,

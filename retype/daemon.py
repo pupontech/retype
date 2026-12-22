@@ -4550,6 +4550,10 @@ class RetypeDaemon:
         self.running = True
         self._start_tray()
         self._start_update_checker()
+        # Pre-warm typo skip-bigram indexes in background so the first typo never stalls typing
+        for _eng in getattr(self.detector, "_typo_engines", {}).values():
+            if hasattr(_eng, "warm_index_async"):
+                _eng.warm_index_async()
 
         def _stop(signum, _frame):
             log.info("Received signal %d, shutting down...", signum)

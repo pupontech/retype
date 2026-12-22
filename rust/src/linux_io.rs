@@ -1,0 +1,400 @@
+//! Native Linux evdev + uinput pass-through I/O and GNOME layout tracker (zero C bindings).
+
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::keycodes::{
+    KeyStroke, Layout, EV_KEY, EV_SYN, KEY_BACKSPACE, KEY_KEYBOARD, KEY_LEFTMETA, KEY_LEFTSHIFT,
+    KEY_SPACE, SYN_REPORT,
+};
+
+const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
+const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
+const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
+const UI_DEV_CREATE: libc::c_ulong = 0x5501;
+const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
+const VIRTUAL_KBD_NAME: &str = "retype-virtual-keyboard";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputEvent {
+    pub tv_sec: libc::time_t,
+    pub tv_usec: libc::suseconds_t,
+    pub ev_type: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+#[repr(C)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct UinputSetup {
+    id: InputId,
+    name: [u8; 80],
+    ff_effects_max: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RawKeyEvent {
+    pub code: u16,
+    pub value: i32, // 0=up, 1=down, 2=repeat
+}
+
+pub struct VirtualKeyboard {
+    file: File,
+    pub key_delay: Duration,
+}
+
+impl VirtualKeyboard {
+    pub fn new(key_delay_ms: f64) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+
+        unsafe {
+            if libc::ioctl(fd, UI_SET_EVBIT as _, EV_KEY as libc::c_int) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(fd, UI_SET_EVBIT as _, EV_SYN as libc::c_int) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for code in 1..249u16 {
+                let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, code as libc::c_int);
+            }
+            for code in 352..536u16 {
+                let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, code as libc::c_int);
+            }
+            let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, KEY_KEYBOARD as libc::c_int);
+
+            let mut setup = UinputSetup {
+                id: InputId {
+                    bustype: 0x03, // BUS_USB
+                    vendor: 0x1234,
+                    product: 0x0104,
+                    version: 1,
+                },
+                name: [0u8; 80],
+                ff_effects_max: 0,
+            };
+            let nb = VIRTUAL_KBD_NAME.as_bytes();
+            setup.name[..nb.len()].copy_from_slice(nb);
+
+            if libc::ioctl(fd, UI_DEV_SETUP as _, &setup) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(fd, UI_DEV_CREATE as _) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Brief settle for udev/libinput to register virtual keyboard
+        thread::sleep(Duration::from_millis(120));
+        Ok(Self {
+            file,
+            key_delay: Duration::from_secs_f64((key_delay_ms / 1000.0).max(0.001)),
+        })
+    }
+
+    fn emit(&mut self, ev_type: u16, code: u16, value: i32) {
+        let ev = InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            ev_type,
+            code,
+            value,
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ev as *const InputEvent) as *const u8,
+                std::mem::size_of::<InputEvent>(),
+            )
+        };
+        let _ = self.file.write_all(bytes);
+    }
+
+    pub fn forward_raw(&mut self, code: u16, value: i32) {
+        self.emit(EV_KEY, code, value);
+        self.emit(EV_SYN, SYN_REPORT, 0);
+    }
+
+    pub fn tap(&mut self, code: u16) {
+        self.forward_raw(code, 1);
+        thread::sleep(self.key_delay);
+        self.forward_raw(code, 0);
+        thread::sleep(self.key_delay);
+    }
+
+    pub fn send_backspaces(&mut self, count: usize) {
+        for _ in 0..count {
+            self.tap(KEY_BACKSPACE);
+        }
+    }
+
+    pub fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
+        for ks in keys {
+            if ks.shift {
+                self.forward_raw(KEY_LEFTSHIFT, 1);
+                thread::sleep(self.key_delay);
+            }
+            self.tap(ks.code);
+            if ks.shift {
+                self.forward_raw(KEY_LEFTSHIFT, 0);
+                thread::sleep(self.key_delay);
+            }
+        }
+    }
+
+    pub fn send_super_space(&mut self) {
+        self.forward_raw(KEY_LEFTMETA, 1);
+        thread::sleep(Duration::from_millis(6));
+        self.forward_raw(KEY_SPACE, 1);
+        thread::sleep(Duration::from_millis(6));
+        self.forward_raw(KEY_SPACE, 0);
+        thread::sleep(Duration::from_millis(6));
+        self.forward_raw(KEY_LEFTMETA, 0);
+        thread::sleep(Duration::from_millis(6));
+    }
+}
+
+impl Drop for VirtualKeyboard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY as _);
+        }
+    }
+}
+
+pub struct KeyboardDevice {
+    pub path: PathBuf,
+    pub name: String,
+    pub file: File,
+    grabbed: bool,
+}
+
+impl Drop for KeyboardDevice {
+    fn drop(&mut self) {
+        if self.grabbed {
+            unsafe {
+                let _ = libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB as _, 0 as libc::c_int);
+            }
+        }
+    }
+}
+
+fn read_device_name(fd: RawFd) -> String {
+    let mut buf = [0u8; 256];
+    let req: libc::c_ulong = 0x8000_4506 | ((buf.len() as libc::c_ulong) << 16);
+    let n = unsafe { libc::ioctl(fd, req as _, buf.as_mut_ptr()) };
+    if n <= 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).to_string()
+}
+
+fn device_has_qwerty_keys(fd: RawFd) -> bool {
+    let mut bits = [0u8; 96];
+    // EVIOCGBIT(EV_KEY=1, 96)
+    let req: libc::c_ulong = 0x8000_4520 | 1 | ((bits.len() as libc::c_ulong) << 16);
+    let n = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
+    if n <= 0 {
+        return false;
+    }
+    let has_bit = |code: usize| (bits[code / 8] & (1 << (code % 8))) != 0;
+    // Must have A, Z, Q, and Space
+    has_bit(30) && has_bit(44) && has_bit(16) && has_bit(57)
+}
+
+pub struct InputMonitor {
+    pub devices: Vec<KeyboardDevice>,
+    pub permission_errors: Vec<String>,
+}
+
+impl InputMonitor {
+    pub fn new() -> Self {
+        Self {
+            devices: Vec::new(),
+            permission_errors: Vec::new(),
+        }
+    }
+
+    pub fn scan(&mut self, grab: bool) {
+        self.permission_errors.clear();
+        let Ok(entries) = fs::read_dir("/dev/input") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if !fname_s.starts_with("event") {
+                continue;
+            }
+            if self.devices.iter().any(|d| d.path == path) {
+                continue;
+            }
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let fd = file.as_raw_fd();
+                    let name = read_device_name(fd);
+                    if name == VIRTUAL_KBD_NAME || name.to_lowercase().contains("retype") {
+                        continue;
+                    }
+                    if !device_has_qwerty_keys(fd) {
+                        continue;
+                    }
+                    let mut grabbed = false;
+                    if grab {
+                        let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
+                        grabbed = rc == 0;
+                    }
+                    self.devices.push(KeyboardDevice {
+                        path,
+                        name,
+                        file,
+                        grabbed,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    self.permission_errors.push(format!("{}: {e}", path.display()));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn poll_events(&mut self, extra_fd: Option<RawFd>, timeout_ms: i32) -> (Vec<RawKeyEvent>, bool) {
+        let mut pfds: Vec<libc::pollfd> = self
+            .devices
+            .iter()
+            .map(|d| libc::pollfd {
+                fd: d.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        if let Some(efd) = extra_fd {
+            pfds.push(libc::pollfd {
+                fd: efd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if pfds.is_empty() {
+            thread::sleep(Duration::from_millis(timeout_ms.max(10) as u64));
+            return (Vec::new(), false);
+        }
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc <= 0 {
+            return (Vec::new(), false);
+        }
+        let mut events = Vec::new();
+        let dev_count = self.devices.len();
+        let ev_size = std::mem::size_of::<InputEvent>();
+        let mut raw_buf = [0u8; 24 * 64];
+        for i in 0..dev_count {
+            if (pfds[i].revents & libc::POLLIN) != 0 {
+                while let Ok(n) = self.devices[i].file.read(&mut raw_buf) {
+                    if n < ev_size {
+                        break;
+                    }
+                    for chunk in raw_buf[..n - (n % ev_size)].chunks_exact(ev_size) {
+                        let ev: InputEvent =
+                            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
+                        if ev.ev_type == EV_KEY {
+                            events.push(RawKeyEvent {
+                                code: ev.code,
+                                value: ev.value,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let extra_ready = extra_fd.is_some() && (pfds[dev_count].revents & libc::POLLIN) != 0;
+        (events, extra_ready)
+    }
+}
+
+/// Lightweight cached GNOME/IBus layout tracker.
+pub struct GnomeLayoutTracker {
+    cached: Layout,
+    last_check: Instant,
+}
+
+impl GnomeLayoutTracker {
+    pub fn new() -> Self {
+        let mut t = Self {
+            cached: Layout::Us,
+            last_check: Instant::now() - Duration::from_secs(10),
+        };
+        t.refresh();
+        t
+    }
+
+    pub fn current(&mut self) -> Layout {
+        if self.last_check.elapsed() >= Duration::from_millis(400) {
+            self.refresh();
+        }
+        self.cached
+    }
+
+    pub fn refresh(&mut self) -> Layout {
+        self.last_check = Instant::now();
+        if let Ok(out) = Command::new("ibus").arg("engine").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+                if s.contains(":il") || s.contains("hebrew") {
+                    self.cached = Layout::Il;
+                    return self.cached;
+                } else if s.contains(":us") || s.contains("xkb:us") {
+                    self.cached = Layout::Us;
+                    return self.cached;
+                }
+            }
+        }
+        self.cached
+    }
+
+    pub fn switch_to(&mut self, target: Layout, vkbd: &mut VirtualKeyboard, timeout_ms: f64) -> bool {
+        if self.refresh() == target {
+            return true;
+        }
+        vkbd.send_super_space();
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_ms / 1000.0);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(8));
+            if self.refresh() == target {
+                thread::sleep(Duration::from_millis(12));
+                return true;
+            }
+        }
+        self.refresh() == target
+    }
+}
+
+pub fn send_desktop_notification(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "retype", "-t", "3500", title, body])
+        .spawn();
+    let _ = CString::new(title);
+}

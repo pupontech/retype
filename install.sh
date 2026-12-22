@@ -67,6 +67,10 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+MemorySwapMax=0
 ExecStart=${BIN_DIR}/retype run
 Restart=on-failure
 RestartSec=2
