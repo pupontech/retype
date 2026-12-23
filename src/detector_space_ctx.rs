@@ -1183,7 +1183,7 @@ fn resolve_oov(
 
     let w2z = &engine.index.word_to_zipf;
     let (split_z, split_a, split_b) = best_missing_space_split(typed, w2z);
-    if split_z >= 3.3 && !(layout == Layout::Us && (split_z < 5.0 || is_en_wn_swap56)) {
+    if split_z >= 3.3 && !(layout == Layout::Us && (split_z < 5.5 || is_en_wn_swap56)) {
         return None;
     }
     let has_spurious_split = layout == Layout::Us && split_z >= 3.3;
@@ -1297,18 +1297,18 @@ fn resolve_oov(
             return None;
         }
         let is_pure_omit = split_z < 4.6 && al1.dl_ops == 1 && al1.del_cnt == 1;
-        let is_pure_dbl = split_z < 4.6 && is_pure_dbl_rep;
+        let is_pure_dbl = split_z < 5.5 && is_pure_dbl_rep;
         let is_pure_swap = t_len >= 6
             && split_z < 4.6
             && al1.dl_ops == 1
             && (al1.swap_xhand + al1.swap_shand) == 1;
-        let is_pure_omit2 = t_len >= 7 && al1.dl_ops == 2 && al1.del_cnt == 2;
+        let is_pure_omit2 = t_len >= 7 && split_z < 5.0 && al1.dl_ops == 2 && al1.del_cnt == 2;
         if !(is_pure_omit || is_pure_dbl || is_pure_swap || is_pure_omit2) {
             return None;
         }
         let lp_split = ctx_lm.score_candidates(prev_words, &[split_a], &[split_b])[0];
         let min_split_gap = if is_pure_dbl {
-            5.0
+            if split_z >= 4.6 { 7.0 } else { 5.0 }
         } else if is_pure_omit && t_len == 4 && split_z < 4.2 {
             4.5
         } else if is_pure_omit2 {
@@ -1498,6 +1498,32 @@ fn resolve_oov(
         }
     }
 
+    // 4-char EN OOV -> 3-char ultra-high-frequency word via single adjacent-key insertion
+    // (e.g. `that yhou can` -> `that you can`).
+    if layout == Layout::Us
+        && cur_z == 0.0
+        && t_len == 4
+        && w1_len == 3
+        && al1.dl_ops == 1
+        && (al1.ins_adj + al1.ins_dbl_adj) == 1
+        && al1.cost <= 0.65
+        && z1 >= 6.0
+        && lp1 >= -7.0
+        && gain1 >= 10.0
+        && nc_gain >= 10.0
+        && margin >= 3.5
+    {
+        let dlm43 = lm.mean_log_prob(w1) - lm.mean_log_prob(typed);
+        if dlm43 >= 0.80 {
+            return Some(ContextSuggestion {
+                target: w1.clone(),
+                ctx_lp: lp1,
+                ctx_gain: gain1,
+                margin,
+            });
+        }
+    }
+
     // Guards
     if (t_len < 5 && !(is_he_webnoise || is_he_nonfinal_sofit)) || w1_len < 4 {
         return None;
@@ -1522,9 +1548,9 @@ fn resolve_oov(
         && (5..=6).contains(&t_len)
         && is_pure_dbl_rep
         && z1 >= 5.0
-        && lp1 >= -8.0
-        && gain1 >= 10.0
-        && nc_gain >= 10.0
+        && lp1 >= -9.5
+        && gain1 >= 7.0
+        && nc_gain >= 9.0
         && margin >= 5.0
     {
         let dlm_dbl = lm.mean_log_prob(w1) - lm.mean_log_prob(typed);

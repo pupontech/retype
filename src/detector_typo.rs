@@ -572,6 +572,12 @@ fn try_context_real_word_fix(
     if cur_z >= 5.2 {
         return None;
     }
+    let min_z_gap = if cur_z >= 3.5 { 2.5 } else { 1.8 };
+    let (min_gain, min_best_lp) = if cur_z >= 3.5 {
+        (11.0, -5.0)
+    } else {
+        (5.5, -7.5)
+    };
     let engine = det.typo_engine(layout);
     let aligned = engine.retrieve_and_align(lower, 8);
     let mut cands = vec![lower.to_string()];
@@ -579,7 +585,7 @@ fn try_context_real_word_fix(
     for (w, z, al) in aligned {
         if al.dl_ops == 1
             && al.cost <= 0.90
-            && z >= cur_z + 1.8
+            && z >= cur_z + min_z_gap
             && !is_us_uk_spelling_twin(lower, &w)
         {
             cands.push(w.clone());
@@ -599,7 +605,7 @@ fn try_context_real_word_fix(
     }
     let (best_lp, meta_idx) = best?;
     let gain = best_lp - cur_lp;
-    if gain >= 5.5 && best_lp >= -7.5 {
+    if gain >= min_gain && best_lp >= min_best_lp {
         let (ref target, tz, _) = cand_meta[meta_idx];
         let fixed = format!("{lead}{}{trail}", preserve_case(core, target));
         return Some(TypoDecision {
@@ -2258,6 +2264,16 @@ fn suggest_minor_typo_inner(
         && pred.target_zipf >= 4.2
         && delta_lm >= 0.70
         && pred.prob >= 0.60;
+    let strong_oov_rot3 = cur_z == 0.0
+        && clen >= 6
+        && first_match
+        && pred.align.rot3_cnt == 1
+        && pred.align.dl_ops == 2
+        && pred.align.cost <= 0.95
+        && pred.target_zipf >= 3.0
+        && delta_lm >= 0.75
+        && pred.prob >= 0.85
+        && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
     let strong_low_zipf_1edit = cur_z <= 2.8
         && first_match
         && pred.align.dl_ops == 1
@@ -2281,6 +2297,7 @@ fn suggest_minor_typo_inner(
         && (pred.prob >= threshold
             || strong_oov_1edit
             || strong_oov_swap_or_double
+            || strong_oov_rot3
             || strong_low_zipf_1edit)
         && pred.target_zipf >= cur_z + 1.4
     {

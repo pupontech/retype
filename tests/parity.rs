@@ -251,3 +251,57 @@ fn fixes_dialy_and_contextual_slve() {
     assert!(!replaces_prev);
     assert_eq!(td_s.to_text, "solve?");
 }
+
+#[test]
+fn guards_bets_and_fixes_blocerk_offten_yhou() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+
+    // #156 FP guard: common real word `bets,` must not be rewritten to `best,`
+    let k_bets = string_to_keystrokes("bets,", Layout::Us).unwrap();
+    let prev_bets: Vec<String> = ["make", "more"].iter().map(|s| s.to_string()).collect();
+    assert!(
+        det.suggest_minor_typo(&k_bets, Layout::Us, &prev_bets).is_none(),
+        "Must not rewrite 'make more bets,' -> 'best,'"
+    );
+    let k_bets_plain = string_to_keystrokes("bets", Layout::Us).unwrap();
+    assert!(
+        det.suggest_minor_typo(&k_bets_plain, Layout::Us, &prev_bets).is_none(),
+        "Must not rewrite 'make more bets' -> 'best'"
+    );
+
+    // #156: 3-char cyclic rollover `blocerk` -> `blocker`
+    let k_blocerk = string_to_keystrokes("blocerk", Layout::Us).unwrap();
+    let td_b = det
+        .suggest_minor_typo(&k_blocerk, Layout::Us, &["is".into(), "the".into()])
+        .expect("Expected 'blocerk' -> 'blocker'");
+    assert_eq!(td_b.to_text, "blocker");
+
+    // #157: contextual doubled-letter repeat `offten` -> `often` despite `off`+`ten` split
+    let k_and = string_to_keystrokes("and", Layout::Us).unwrap();
+    let k_offten = string_to_keystrokes("offten", Layout::Us).unwrap();
+    let prev_offten: Vec<String> = ["too", "low"].iter().map(|s| s.to_string()).collect();
+    let (td_o, replaces_prev) = det
+        .suggest_context_typo(&k_and, &k_offten, Layout::Us, &prev_offten)
+        .expect("Expected 'too low and offten' -> 'often'");
+    assert!(!replaces_prev);
+    assert_eq!(td_o.to_text, "often");
+
+    // #160: 4-char OOV -> 3-char ultra-high-freq adjacent-key graze `yhou` -> `you`
+    let k_that = string_to_keystrokes("that", Layout::Us).unwrap();
+    let k_yhou = string_to_keystrokes("yhou", Layout::Us).unwrap();
+    let prev_yhou: Vec<String> = ["an", "intuition"].iter().map(|s| s.to_string()).collect();
+    let (td_y, replaces_prev_y) = det
+        .suggest_context_typo(&k_that, &k_yhou, Layout::Us, &prev_yhou)
+        .expect("Expected 'an intuition that yhou' -> 'you'");
+    assert!(!replaces_prev_y);
+    assert_eq!(td_y.to_text, "you");
+
+    // Negative safety: real 4-char words/names must remain untouched
+    for safe in ["thou", "chou", "zhou"] {
+        let k_safe = string_to_keystrokes(safe, Layout::Us).unwrap();
+        assert!(
+            det.suggest_context_typo(&k_that, &k_safe, Layout::Us, &prev_yhou).is_none(),
+            "Must not touch real 4-char word/name: {safe}"
+        );
+    }
+}

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{load_ignore_words, models_dir, Config, UsageState, VERSION};
 use crate::detector::LanguageDetector;
+use crate::detector_switch::strip_outer_punct;
 use crate::keycodes::{
     is_enter_key, is_layout_sensitive_key, is_non_shift_modifier, is_printable_key, is_reset_key,
     is_shift_key, is_shortcut_exclude_modifier, is_shortcut_switch_modifier, is_universal_trigger,
@@ -224,6 +225,16 @@ impl RetypeDaemon {
         self.prev_words.push_back(w);
     }
 
+    fn update_prev_word_entry(&mut self, text: &str, trigger_ks: KeyStroke, layout: Layout) {
+        if trigger_ks.code == KEY_SPACE {
+            let last_tok = text.split_whitespace().last().unwrap_or(text);
+            self.prev_word_entry = string_to_keystrokes(last_tok, layout)
+                .map(|k| (k, trigger_ks, layout));
+        } else {
+            self.prev_word_entry = None;
+        }
+    }
+
     fn start_update_checker(&self) {
         if !self.config.check_updates || is_update_check_disabled_by_env() {
             return;
@@ -326,7 +337,10 @@ impl RetypeDaemon {
         self.idle_corrected = true;
         let cur_layout = backend.current_layout();
 
-        if self.word_buf.len() >= 3 && !self.detector.is_common_prefix(&self.word_buf, cur_layout) {
+        let idle_core_len = strip_outer_punct(&render_keystrokes(&self.word_buf, cur_layout), cur_layout)
+            .chars()
+            .count();
+        if idle_core_len >= 3 && !self.detector.is_common_prefix(&self.word_buf, cur_layout) {
             if let Some(dec) = self
                 .detector
                 .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
@@ -809,6 +823,7 @@ impl RetypeDaemon {
                         back_prefix.len()
                     );
                     self.prev_ambig_words.clear();
+                    self.update_prev_word_entry(&dec.to_text, trigger_ks, dec.to_layout);
                     self.push_prev_word(dec.to_text);
                     self.clear_word();
                     return;
@@ -869,7 +884,10 @@ impl RetypeDaemon {
                                         eprintln!("[INFO] Space-shift fix [{}] ({}): {:?} -> {:?}", cur_layout.as_str(), td.reason, td.from_text, td.to_text);
                                         self.prev_ambig_words.clear();
                                         self.prev_word_entry = None;
-                                        self.push_prev_word(td.to_text);
+                                        let _ = self.prev_words.pop_back();
+                                        for tok in td.to_text.split_whitespace() {
+                                            self.push_prev_word(tok.to_string());
+                                        }
                                         self.clear_word();
                                         return;
                                     }
@@ -910,7 +928,7 @@ impl RetypeDaemon {
                                         self.typo_bs_count = 0;
                                         eprintln!("[INFO] Context typo fix [{}] ({}): {:?} -> {:?}", cur_layout.as_str(), td.reason, td.from_text, td.to_text);
                                         self.prev_ambig_words.clear();
-                                        self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
+                                        self.update_prev_word_entry(&td.to_text, trigger_ks, cur_layout);
                                         if replaces_prev {
                                             let _ = self.prev_words.pop_back();
                                             for tok in td.to_text.split_whitespace() {
@@ -968,7 +986,10 @@ impl RetypeDaemon {
                                     td.to_text
                                 );
                                 self.prev_ambig_words.clear();
-                                self.push_prev_word(td.to_text);
+                                self.update_prev_word_entry(&td.to_text, trigger_ks, cur_layout);
+                                for tok in td.to_text.split_whitespace() {
+                                    self.push_prev_word(tok.to_string());
+                                }
                                 self.clear_word();
                                 return;
                             }
@@ -1503,5 +1524,116 @@ impl RetypeDaemon {
         }
         monitor.close();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend {
+        layout: Layout,
+        screen: String,
+    }
+
+    impl MockBackend {
+        fn new(layout: Layout) -> Self {
+            Self {
+                layout,
+                screen: String::new(),
+            }
+        }
+    }
+
+    impl PlatformBackend for MockBackend {
+        fn current_layout(&mut self) -> Layout {
+            self.layout
+        }
+        fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
+            self.layout = target;
+            true
+        }
+        fn forward_raw(&mut self, code: u16, value: i32) {
+            if value != 1 {
+                return;
+            }
+            if code == KEY_BACKSPACE {
+                self.screen.pop();
+            } else if code == KEY_SPACE {
+                self.screen.push(' ');
+            } else if let Some((ch, _)) = map_key(code, self.layout) {
+                self.screen.push(ch);
+            }
+        }
+        fn release_all_held(&mut self) -> Vec<u16> {
+            Vec::new()
+        }
+        fn send_backspaces(&mut self, count: usize) {
+            for _ in 0..count {
+                self.screen.pop();
+            }
+        }
+        fn send_keystrokes(&mut self, keys: &[KeyStroke]) {
+            self.screen.push_str(&render_keystrokes(keys, self.layout));
+        }
+        fn notify(&self, _title: &str, _message: &str) {}
+        fn keyboard_names(&self) -> Vec<String> {
+            vec!["Mock".to_string()]
+        }
+    }
+
+    fn make_test_daemon() -> RetypeDaemon {
+        let mut cfg = Config::default();
+        cfg.pre_delete_settle_ms = 0.0;
+        cfg.key_delay_ms = 0.0;
+        cfg.idle_correction_ms = 500;
+        RetypeDaemon::new(cfg).unwrap()
+    }
+
+    fn type_text(daemon: &mut RetypeDaemon, backend: &mut MockBackend, text: &str) {
+        let keys = string_to_keystrokes(text, Layout::Us).unwrap();
+        for ks in keys {
+            if ks.shift {
+                daemon.handle_event(KeyEvent { code: KEY_LEFTSHIFT, value: 1 }, backend);
+            }
+            daemon.handle_event(KeyEvent { code: ks.code, value: 1 }, backend);
+            daemon.handle_event(KeyEvent { code: ks.code, value: 0 }, backend);
+            if ks.shift {
+                daemon.handle_event(KeyEvent { code: KEY_LEFTSHIFT, value: 0 }, backend);
+            }
+        }
+    }
+
+    #[test]
+    fn context_typo_fix_updates_prev_word_entry_without_over_backspacing() {
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "go over reported issuesa nd ");
+        // #158: `issuesa` is fixed to `issues`; `prev_word_entry` must reflect `issues`
+        // (6 chars) so the subsequent `nd ` never over-backspaces into `reported `.
+        assert!(
+            backend.screen.starts_with("go over reported issues "),
+            "Unexpected screen output (over-backspaced?): {:?}",
+            backend.screen
+        );
+    }
+
+    #[test]
+    fn idle_switch_ignores_two_letter_prefix_after_open_paren() {
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        // Type `(ak` (only 2 alphabetic chars after `(`)
+        daemon.handle_event(KeyEvent { code: KEY_RIGHTSHIFT, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: 10 /* KEY_9 -> '(' */, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: 10, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_RIGHTSHIFT, value: 0 }, &mut backend);
+        type_text(&mut daemon, &mut backend, "ak");
+
+        // Simulate idle timeout expiring
+        daemon.last_key_at = Some(Instant::now() - Duration::from_secs(2));
+        daemon.try_idle_correction(&mut backend);
+
+        // #131: must stay in US layout and NOT switch `(ak` -> `(של`
+        assert_eq!(backend.layout, Layout::Us);
     }
 }
