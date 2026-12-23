@@ -1176,6 +1176,13 @@ impl RetypeDaemon {
         let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
         let mut raw = String::new();
         let _ = conn.read_to_string(&mut raw);
+        let resp = self.handle_ipc_command(&raw, current_layout, keyboards);
+        let _ = conn.write_all(format!("{resp}\n").as_bytes());
+    }
+
+    /// Apply one control command (`status`, `pause`, `typos on`, ...) and return the status JSON.
+    /// Shared by the Unix socket and the Windows named pipe.
+    fn handle_ipc_command(&mut self, raw: &str, current_layout: Layout, keyboards: &[String]) -> serde_json::Value {
         let trimmed = raw.trim();
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("status");
@@ -1203,8 +1210,7 @@ impl RetypeDaemon {
             _ => {}
         }
 
-        let resp = self.build_status_json(current_layout, keyboards);
-        let _ = conn.write_all(format!("{resp}\n").as_bytes());
+        self.build_status_json(current_layout, keyboards)
     }
 
     #[cfg(target_os = "linux")]
@@ -1536,11 +1542,28 @@ impl RetypeDaemon {
         };
         self.start_update_checker();
 
+        // `retype status/pause/resume/typos/quit` talk to us over a per-user named pipe.
+        let ipc_requests = match crate::ipc::bind_windows_listener() {
+            Ok(rx) => Some(rx),
+            Err(e) => {
+                eprintln!("[WARN] Control pipe unavailable, CLI commands won't reach this daemon: {e}");
+                None
+            }
+        };
+
         eprintln!("[INFO] retype (Rust v{VERSION}) started on Windows");
         while self.running.load(Ordering::SeqCst) {
             let events = monitor.poll(Duration::from_millis(50));
             for ev in events {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+            }
+            if let Some(rx) = &ipc_requests {
+                for req in rx.try_iter() {
+                    let layout = backend.current_layout();
+                    let kbs = backend.keyboard_names();
+                    let resp = self.handle_ipc_command(&req.command, layout, &kbs);
+                    let _ = req.reply.send(resp);
+                }
             }
         }
         monitor.close();
@@ -1612,6 +1635,21 @@ mod tests {
         cfg.key_delay_ms = 0.0;
         cfg.idle_correction_ms = 500;
         RetypeDaemon::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn ipc_commands_change_state_and_report_it() {
+        let mut daemon = make_test_daemon();
+        let kbs = vec!["test".to_string()];
+        assert_eq!(daemon.handle_ipc_command("status\n", Layout::Us, &kbs)["enabled"], true);
+        assert_eq!(daemon.handle_ipc_command("pause\n", Layout::Us, &kbs)["enabled"], false);
+        assert_eq!(daemon.handle_ipc_command("resume", Layout::Us, &kbs)["enabled"], true);
+        let typos = daemon.handle_ipc_command("typos off\n", Layout::Us, &kbs);
+        assert_eq!(typos["minor_typo_correction"], false);
+        assert_eq!(daemon.handle_ipc_command("typos on", Layout::Us, &kbs)["minor_typo_correction"], true);
+        let status = daemon.handle_ipc_command("status", Layout::Il, &kbs);
+        assert_eq!(status["current_layout"], Layout::Il.as_str());
+        assert_eq!(daemon.handle_ipc_command("quit", Layout::Us, &kbs)["running"], false);
     }
 
     fn type_text(daemon: &mut RetypeDaemon, backend: &mut MockBackend, text: &str) {
