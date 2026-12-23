@@ -774,15 +774,36 @@ impl RetypeDaemon {
             } else {
                 self.last_space_at = None;
             }
-            if !self.buf_poisoned && !self.word_buf.is_empty() {
+            if !self.word_buf.is_empty()
+                && (!self.buf_poisoned || self.word_buf.len() >= 4)
+            {
                 let cur_layout = backend.current_layout();
-                if let Some(dec) =
-                    self.detector
-                        .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
-                {
+                let switch_dec = self
+                    .detector
+                    .detect(&self.word_buf, cur_layout, &self.enabled_layouts)
+                    .filter(|dec| {
+                        if !self.buf_poisoned {
+                            return true;
+                        }
+                        // After an empty-buffer Backspace (e.g. mashing BS at start of line),
+                        // still rescue high-confidence 4+ char wrong-layout words (`שכאקר` -> `after`)
+                        // without touching real words or typo-correction paths.
+                        if dec.from_layout == dec.to_layout {
+                            return false;
+                        }
+                        let from_low = dec.from_text.to_lowercase();
+                        let to_low = dec.to_text.to_lowercase();
+                        self.detector.wf(dec.from_layout).zipf(&from_low) == 0.0
+                            && self.detector.wf(dec.to_layout).zipf(&to_low) >= 4.0
+                    });
+                if let Some(dec) = switch_dec {
                     let keys = self.word_buf.clone();
                     // Check if 1-2 preceding short/ambiguous words in `cur_layout` should be back-corrected too
-                    let back_prefix = self.collect_back_correctable_prefix(cur_layout, dec.to_layout);
+                    let back_prefix = if self.buf_poisoned {
+                        Vec::new()
+                    } else {
+                        self.collect_back_correctable_prefix(cur_layout, dec.to_layout)
+                    };
                     let total_bs: usize = back_prefix
                         .iter()
                         .map(|(pk, _)| pk.len() + 1)
@@ -850,7 +871,7 @@ impl RetypeDaemon {
                     return;
                 }
 
-                if self.config.minor_typo_correction {
+                if !self.buf_poisoned && self.config.minor_typo_correction {
                     let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
 
                     // 1) Space-shift & accidental-space merge across (prev_word, cur_word)
@@ -1018,25 +1039,27 @@ impl RetypeDaemon {
                     }
                 }
 
-                // Track previous word for space-shift & contextual lookahead/trigram fixes
-                if code == KEY_SPACE {
-                    self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
-                } else {
-                    self.prev_word_entry = None;
-                }
-
-                // Track short/ambiguous words (len <= 3) for potential prefix back-correction
-                if code == KEY_SPACE && self.word_buf.len() <= 3 {
-                    if self.prev_ambig_words.len() >= 2 {
-                        self.prev_ambig_words.pop_front();
+                if !self.buf_poisoned {
+                    // Track previous word for space-shift & contextual lookahead/trigram fixes
+                    if code == KEY_SPACE {
+                        self.prev_word_entry = Some((self.word_buf.clone(), trigger_ks, cur_layout));
+                    } else {
+                        self.prev_word_entry = None;
                     }
-                    self.prev_ambig_words.push_back((self.word_buf.clone(), trigger_ks, cur_layout));
-                } else {
-                    self.prev_ambig_words.clear();
-                }
 
-                let rendered = render_keystrokes(&self.word_buf, cur_layout);
-                self.push_prev_word(rendered);
+                    // Track short/ambiguous words (len <= 3) for potential prefix back-correction
+                    if code == KEY_SPACE && self.word_buf.len() <= 3 {
+                        if self.prev_ambig_words.len() >= 2 {
+                            self.prev_ambig_words.pop_front();
+                        }
+                        self.prev_ambig_words.push_back((self.word_buf.clone(), trigger_ks, cur_layout));
+                    } else {
+                        self.prev_ambig_words.clear();
+                    }
+
+                    let rendered = render_keystrokes(&self.word_buf, cur_layout);
+                    self.push_prev_word(rendered);
+                }
             }
             self.clear_word();
             backend.forward_raw(code, val);
@@ -1080,8 +1103,8 @@ impl RetypeDaemon {
                 self.last_unshifted_sym = None;
             }
             backend.forward_raw(code, val);
+            self.word_buf.push(KeyStroke::new(code, self.held_shift));
             if !self.buf_poisoned {
-                self.word_buf.push(KeyStroke::new(code, self.held_shift));
                 self.last_key_at = Some(Instant::now());
                 self.idle_corrected = false;
 
@@ -1728,5 +1751,80 @@ mod tests {
 
         type_text(&mut daemon, &mut backend, "that ");
         assert_eq!(backend.screen, "a solution that ");
+    }
+
+    #[test]
+    fn ambiguous_3char_swap_uses_context_and_never_guesses_blindly() {
+        // #221: `do not explain hwo ` must fix to `how`, not `who`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "do not explain hwo ");
+        assert_eq!(backend.screen, "do not explain how ");
+
+        // Without context, ambiguous `hwo` stays untouched (zero FP)
+        let mut daemon2 = make_test_daemon();
+        let mut backend2 = MockBackend::new(Layout::Us);
+        type_text(&mut daemon2, &mut backend2, "hwo ");
+        assert_eq!(backend2.screen, "hwo ");
+
+        // Ambiguous `onw` (`now` vs `own`) disambiguates cleanly by context
+        let mut daemon3 = make_test_daemon();
+        let mut backend3 = MockBackend::new(Layout::Us);
+        type_text(&mut daemon3, &mut backend3, "on my onw ");
+        assert_eq!(backend3.screen, "on my own ");
+
+        let mut daemon4 = make_test_daemon();
+        let mut backend4 = MockBackend::new(Layout::Us);
+        type_text(&mut daemon4, &mut backend4, "right onw ");
+        assert_eq!(backend4.screen, "right now ");
+
+        // Unambiguous 3-char swap still works standalone
+        let mut daemon5 = make_test_daemon();
+        let mut backend5 = MockBackend::new(Layout::Us);
+        type_text(&mut daemon5, &mut backend5, "teh ");
+        assert_eq!(backend5.screen, "the ");
+    }
+
+    #[test]
+    fn seven_char_internal_echo_insertion_fixes_reasoan_with_zero_fp() {
+        // #220: `reasoan` -> `reason`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "a reasoan ");
+        assert_eq!(backend.screen, "a reason ");
+
+        // Negative safety: real 7-char OOV dictionary words must stay untouched
+        for word in ["moistly ", "slummer "] {
+            let mut d = make_test_daemon();
+            let mut b = MockBackend::new(Layout::Us);
+            type_text(&mut d, &mut b, word);
+            assert_eq!(b.screen, word, "false positive on {word:?}");
+        }
+    }
+
+    #[test]
+    fn empty_backspace_poison_still_switches_strong_wrong_layout_word() {
+        // #225: extra Backspace on empty buffer must not block `שכאקר` -> `after`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Il);
+        type_text(&mut daemon, &mut backend, "i");
+        for _ in 0..2 {
+            daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend);
+            daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend);
+        }
+        assert!(daemon.buf_poisoned);
+        type_text(&mut daemon, &mut backend, "after ");
+        assert_eq!(backend.layout, Layout::Us);
+        assert_eq!(backend.screen, "after ");
+
+        // Negative safety: poisoned buffer still blocks minor typo correction on suffix edits
+        let mut daemon2 = make_test_daemon();
+        let mut backend2 = MockBackend::new(Layout::Us);
+        type_text(&mut daemon2, &mut backend2, "hello ");
+        daemon2.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend2);
+        daemon2.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend2);
+        assert!(daemon2.buf_poisoned);
+        type_text(&mut daemon2, &mut backend2, "teh ");
+        assert_eq!(backend2.screen, "helloteh ");
     }
 }

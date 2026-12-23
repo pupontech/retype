@@ -885,29 +885,68 @@ fn suggest_minor_typo_inner(
     // trailing adjacent graze (`myt`->`my`), internal adjacent graze (`mty`->`my`).
     if clen == 3 {
         if cur_z <= 3.1 {
-            let mut best_swap: Option<(f32, String)> = None;
+            let mut swap_cands: Vec<(f32, String)> = Vec::new();
             for i in 0..2 {
                 if chars[i] != chars[i + 1] {
                     let cand = splice_swap(&chars, i);
                     let cz = wf.zipf(&cand);
                     if cz >= 5.5 && cz >= cur_z + 2.8 {
-                        if best_swap.as_ref().map_or(true, |(bz, _)| cz > *bz) {
-                            best_swap = Some((cz, cand));
+                        if !swap_cands.iter().any(|(_, w)| w == &cand) {
+                            swap_cands.push((cz, cand));
                         }
                     }
                 }
             }
-            if let Some((cz, cand)) = best_swap {
-                return make_decision(
-                    layout,
-                    &raw,
-                    lead,
-                    core,
-                    trail,
-                    &cand,
-                    "swap",
-                    format!("typo:swap(z:{cur_z:.1}->{cz:.1})"),
-                );
+            if !swap_cands.is_empty() {
+                swap_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                if swap_cands.len() == 1 || (swap_cands[0].0 - swap_cands[1].0) >= 1.3 {
+                    let (cz, ref cand) = swap_cands[0];
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        cand,
+                        "swap",
+                        format!("typo:swap(z:{cur_z:.1}->{cz:.1})"),
+                    );
+                } else if !prev_words.is_empty() {
+                    // Ambiguous 2-way 3-char swap (e.g. `hwo` -> `who`/`how`, `onw` -> `now`/`own`):
+                    // disambiguate with ContextGRU-LM rather than guessing blindly by Zipf.
+                    if let Some(ctx) = det.ctx(layout) {
+                        let cands = vec![
+                            lower.clone(),
+                            swap_cands[0].1.clone(),
+                            swap_cands[1].1.clone(),
+                        ];
+                        let sc = ctx.score_candidates(prev_words, &cands, &[]);
+                        if sc.len() == 3 {
+                            let (best_idx, best_lp, second_lp) = if sc[1] >= sc[2] {
+                                (0usize, sc[1], sc[2])
+                            } else {
+                                (1usize, sc[2], sc[1])
+                            };
+                            let gain = best_lp - sc[0];
+                            let margin = best_lp - second_lp;
+                            if best_lp >= -8.0 && margin >= 1.25 && gain >= 6.0 {
+                                let (_, ref cand) = swap_cands[best_idx];
+                                return make_decision(
+                                    layout,
+                                    &raw,
+                                    lead,
+                                    core,
+                                    trail,
+                                    cand,
+                                    "ctx",
+                                    format!(
+                                        "typo:swap-ctx(lp:{best_lp:.1}, gain:{gain:+.1}, m:{margin:+.1})"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         if layout == Layout::Us && cur_z <= 3.35 {
@@ -1140,8 +1179,8 @@ fn suggest_minor_typo_inner(
                 if !cands_rep.contains(&c) && !cands_swap.contains(&c) {
                     cands_ins.insert(c);
                 }
-            } else if (layout == Layout::Us || he_internal_sofit)
-                && clen >= 8
+            } else if ((layout == Layout::Us || he_internal_sofit) && clen >= 8
+                || (layout == Layout::Us && !is_title && clen == 7 && c.contains(chars[i])))
                 && i >= 1
                 && i < clen - 1
             {
@@ -1922,31 +1961,55 @@ fn suggest_minor_typo_inner(
         }
     }
 
-    // Long 8+ char internal non-adjacent insertion (`cands_ins_long`)
+    // Long 8+ char internal non-adjacent insertion, plus strict 7-char internal echo insertion (`reasoan`->`reason`)
     if !cands_ins_long.is_empty() && !is_strong_compound && !is_morph {
-        if let Some((best, bz, dlm)) = pick_best(
-            &cands_ins_long,
-            &lower,
-            cur_z,
-            &mut cur_lm_cache,
-            wf,
-            lm,
-            2.9,
-            1.3,
-            3.0,
-            (1.50 / clen as f32).max(0.10),
-            None,
-        ) {
-            return make_decision(
-                layout,
-                &raw,
-                lead,
-                core,
-                trail,
-                &best,
-                "insert",
-                format!("typo:insert(long, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
-            );
+        let (min_z_long, min_dlm_long, max_cur_lm_long) = if clen == 7 {
+            (4.8, 0.55, Some(-2.40))
+        } else {
+            (2.9, (1.50 / clen as f32).max(0.10), None)
+        };
+        let cur_lm_ok = max_cur_lm_long.map_or(true, |cap| {
+            *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower)) <= cap
+        });
+        if cur_lm_ok {
+            if let Some((best, bz, dlm)) = pick_best(
+                &cands_ins_long,
+                &lower,
+                cur_z,
+                &mut cur_lm_cache,
+                wf,
+                lm,
+                min_z_long,
+                1.3,
+                3.0,
+                min_dlm_long,
+                None,
+            ) {
+                let rival_ok = clen >= 8
+                    || !has_dl1_rival(
+                        &chars,
+                        &lower,
+                        &best,
+                        (bz - 1.3).max(2.5),
+                        &cands_rep,
+                        &cands_swap,
+                        &cands_omit,
+                        layout,
+                        wf,
+                    );
+                if rival_ok {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &best,
+                        "insert",
+                        format!("typo:insert(long, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
+                    );
+                }
+            }
         }
     }
 
