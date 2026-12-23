@@ -318,3 +318,50 @@ fn guards_bets_and_fixes_blocerk_offten_yhou() {
         .expect("Expected 'theroughput' -> 'throughput'");
     assert_eq!(td_tp.to_text, "throughput");
 }
+
+#[test]
+fn fixes_webnoise_ctx_and_contraction_adj_sub_safely() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+
+    // Positive regressions from reports #191, #204, #207
+    for (prev, typed, expected) in [
+        (&["confirm", "you"][..], "relased", "released"),
+        (&["i"][..], "anm", "am"),
+        (&["and"][..], "weer", "were"),
+        (&["so"][..], "ket's", "let's"),
+        (&["i"][..], "don'r", "don't"),
+        (&["i"][..], "can'r", "can't"),
+    ] {
+        let prev_v: Vec<String> = prev.iter().map(|s| s.to_string()).collect();
+        let ks = string_to_keystrokes(typed, Layout::Us).unwrap();
+        let td = det
+            .suggest_minor_typo(&ks, Layout::Us, &prev_v)
+            .unwrap_or_else(|| panic!("Expected {prev:?} {typed:?} -> {expected:?}"));
+        assert_eq!(td.to_text, expected);
+    }
+
+    // Negative safety: real possessives, capitalized names, valid contractions, and real words
+    for (prev, safe) in [
+        (&["my"][..], "pet's"),
+        (&["the"][..], "Sue's"),
+        (&["the"][..], "Ket's"),
+        (&["and"][..], "he'd"),
+        (&["and"][..], "she'd"),
+        (&["the"][..], "hr's"),
+        (&["and"][..], "veer"),
+        (&["the"][..], "mire"),
+        (&["and"][..], "whiled"),
+        (&["i"][..], "gelt"),
+        (&["the"][..], "tike"),
+        (&["a"][..], "mullion"),
+        (&["the", "landing"][..], "pge"),
+        (&["looks", "like"][..], "thae"),
+    ] {
+        let prev_v: Vec<String> = prev.iter().map(|s| s.to_string()).collect();
+        let ks = string_to_keystrokes(safe, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &prev_v).is_none(),
+            "Must not rewrite safe word/possessive {prev:?} {safe:?}"
+        );
+    }
+}

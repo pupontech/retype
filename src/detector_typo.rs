@@ -499,8 +499,8 @@ fn has_dl1_rival(
 }
 
 /// Fix common OOV English contraction typos like `sdon't` -> `don't`, `don'tr` -> `don't`,
-/// `dno't` -> `don't`, `it''s` -> `it's`, `hav'ent` -> `haven't`.
-fn fix_en_contraction(lower: &str, wf: &WordFreqTable) -> Option<String> {
+/// `dno't` -> `don't`, `it''s` -> `it's`, `hav'ent` -> `haven't`, `ket's` -> `let's`.
+fn fix_en_contraction(lower: &str, is_title: bool, wf: &WordFreqTable) -> Option<String> {
     if EN_CONTRACTIONS.contains(&lower) {
         return None;
     }
@@ -553,6 +553,51 @@ fn fix_en_contraction(lower: &str, wf: &WordFreqTable) -> Option<String> {
             }
         }
     }
+    // 5) Unique single adjacent-key substitution: e.g. `ket's` -> `let's`, `don'r` -> `don't`
+    if wf.zipf(lower) < 2.0 && chars.iter().filter(|&&c| c == '\'').count() == 1 {
+        let mut unique: Option<&'static str> = None;
+        let mut count = 0usize;
+        for &cand in EN_CONTRACTIONS {
+            let c_chars: Vec<char> = cand.chars().collect();
+            if c_chars.len() != n {
+                continue;
+            }
+            let mut diff_idx = None;
+            let mut diffs = 0usize;
+            for i in 0..n {
+                if c_chars[i] != chars[i] {
+                    diffs += 1;
+                    diff_idx = Some(i);
+                    if diffs > 1 {
+                        break;
+                    }
+                }
+            }
+            if diffs == 1 {
+                let i = diff_idx.unwrap();
+                if chars[i] != '\''
+                    && c_chars[i] != '\''
+                    && keys_adjacent(chars[i], c_chars[i], Layout::Us)
+                {
+                    unique = Some(cand);
+                    count += 1;
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        if count == 1 {
+            let target = unique.unwrap();
+            // Protect possessive `'s` forms (e.g. `pet's`, `Sue's`, `Ket's`, `hr's`)
+            if let Some(stem) = lower.strip_suffix("'s") {
+                if is_title || stem.chars().count() < 3 || wf.zipf(stem) >= 2.8 {
+                    return None;
+                }
+            }
+            return Some(target.to_string());
+        }
+    }
     None
 }
 
@@ -572,9 +617,12 @@ fn try_context_real_word_fix(
     if cur_z >= 5.2 {
         return None;
     }
-    let min_z_gap = if cur_z >= 3.5 { 2.5 } else { 1.8 };
+    let is_webnoise = cur_z <= 2.0;
+    let min_z_gap = if cur_z >= 3.5 || is_webnoise { 2.5 } else { 1.8 };
     let (min_gain, min_best_lp) = if cur_z >= 3.5 {
         (11.0, -5.0)
+    } else if is_webnoise {
+        (7.5, -8.0)
     } else {
         (5.5, -7.5)
     };
@@ -586,6 +634,7 @@ fn try_context_real_word_fix(
         if al.dl_ops == 1
             && al.cost <= 0.90
             && z >= cur_z + min_z_gap
+            && (!is_webnoise || (al.sub_adj == 0 && al.sub_far == 0 && z >= 5.0))
             && !is_us_uk_spelling_twin(lower, &w)
         {
             cands.push(w.clone());
@@ -598,15 +647,28 @@ fn try_context_real_word_fix(
     let scores = ctx.score_candidates(prev_words, &cands, &[]);
     let cur_lp = scores[0];
     let mut best: Option<(f32, usize)> = None;
+    let mut second_lp = -30.0f32;
     for (idx, &lp) in scores.iter().enumerate().skip(1) {
         if best.map_or(true, |(blp, _)| lp > blp) {
+            if let Some((prev_blp, _)) = best {
+                second_lp = second_lp.max(prev_blp);
+            }
             best = Some((lp, idx - 1));
+        } else {
+            second_lp = second_lp.max(lp);
         }
     }
     let (best_lp, meta_idx) = best?;
     let gain = best_lp - cur_lp;
-    if gain >= min_gain && best_lp >= min_best_lp {
+    let margin = best_lp - second_lp;
+    if gain >= min_gain && best_lp >= min_best_lp && (!is_webnoise || margin >= 3.0) {
         let (ref target, tz, _) = cand_meta[meta_idx];
+        if is_webnoise {
+            let lm = det.lm(layout);
+            if lm.mean_log_prob(target) - lm.mean_log_prob(lower) < 0.15 {
+                return None;
+            }
+        }
         let fixed = format!("{lead}{}{trail}", preserve_case(core, target));
         return Some(TypoDecision {
             layout,
@@ -758,7 +820,7 @@ fn suggest_minor_typo_inner(
     // Internal apostrophe contractions (US only)
     if lower.contains('\'') {
         if layout == Layout::Us {
-            if let Some(fixed_contr) = fix_en_contraction(&lower, wf) {
+            if let Some(fixed_contr) = fix_en_contraction(&lower, is_title, wf) {
                 return make_decision(
                     layout,
                     &raw,
@@ -941,6 +1003,19 @@ fn suggest_minor_typo_inner(
                         }
                     }
                 }
+            }
+        }
+        if layout == Layout::Us
+            && !is_title
+            && !prev_words.is_empty()
+            && cur_z > 0.0
+            && cur_z <= 2.0
+            && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false)
+        {
+            if let Some(ctx_dec) = try_context_real_word_fix(
+                det, &raw, lead, core, trail, &lower, cur_z, layout, prev_words,
+            ) {
+                return Some(ctx_dec);
             }
         }
         return None;
@@ -2229,128 +2304,143 @@ fn suggest_minor_typo_inner(
     //          (handles DL=1..4 like `usbortiidnate`, `אופטעימיזציה`, `להםיץ`,
     //           `beter` -> `better`, `characteristcs` -> `characteristics`)
     // -----------------------------------------------------------------------
-    let pred = engine.predict(&lower, cur_z, lm, 16)?;
-    let scorer = engine.scorer.as_ref()?;
-    if is_us_uk_spelling_twin(&lower, &pred.target) {
-        return None;
-    }
-    if is_morph && pred.prob < 0.985 {
-        return None;
-    }
-    if split_z >= 4.4 && pred.prob < 0.98 {
-        return None;
-    }
+    if let (Some(pred), Some(scorer)) = (engine.predict(&lower, cur_z, lm, 16), engine.scorer.as_ref()) {
+        if is_us_uk_spelling_twin(&lower, &pred.target) {
+            return None;
+        }
+        if is_morph && pred.prob < 0.985 {
+            return None;
+        }
+        if split_z >= 4.4 && pred.prob < 0.98 {
+            return None;
+        }
 
-    let threshold = scorer.threshold.max(0.82);
-    let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
-    let tgt_lm = lm.mean_log_prob(&pred.target);
-    let delta_lm = tgt_lm - cur_lm;
-    let first_match = lower.chars().next() == pred.target.chars().next();
-    let strong_oov_1edit = cur_z == 0.0
-        && first_match
-        && pred.align.dl_ops == 1
-        && pred.align.cost <= 0.85
-        && pred.target_zipf >= 4.0
-        && delta_lm >= 0.65
-        && pred.prob >= 0.65
-        && pred.runner_up_align.map_or(true, |r| {
-            r.cost >= pred.align.cost + 0.30 || pred.target_zipf >= pred.runner_up_zipf + 1.5
-        });
-    let strong_oov_swap_or_double = cur_z == 0.0
-        && first_match
-        && pred.align.cost <= 0.90
-        && (pred.align.swap_xhand + pred.align.swap_shand > 0
-            || pred.align.ins_dbl_adj + pred.align.ins_echo + pred.align.del_dbl > 0)
-        && pred.target_zipf >= 4.2
-        && delta_lm >= 0.70
-        && pred.prob >= 0.60;
-    let strong_oov_rot3 = cur_z == 0.0
-        && clen >= 6
-        && first_match
-        && pred.align.rot3_cnt == 1
-        && pred.align.dl_ops == 2
-        && pred.align.cost <= 0.95
-        && pred.target_zipf >= 3.0
-        && delta_lm >= 0.75
-        && pred.prob >= 0.85
-        && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
-    let strong_low_zipf_1edit = cur_z <= 2.8
-        && first_match
-        && pred.align.dl_ops == 1
-        && pred.align.del_dbl == 1
-        && pred.target_zipf >= 5.0
-        && pred.target_zipf >= cur_z + 2.6
-        && delta_lm >= 0.35
-        && pred.runner_up_align.map_or(true, |r| {
-            r.cost >= pred.align.cost + 0.25 || pred.target_zipf >= pred.runner_up_zipf + 1.5
-        });
-
-    // Guard against leading-char protected prefix false positives (e.g. `hjudgement` -> `judgement`)
-    let lead_protected = layout == Layout::Us
-        && !first_match
-        && pred.align.dl_ops == 1
-        && pred.target.chars().count() + 1 == clen
-        && US_LEAD_INS_PROTECTED.contains(chars[0])
-        && pred.prob < threshold;
-
-    if !lead_protected
-        && (pred.prob >= threshold
-            || strong_oov_1edit
-            || strong_oov_swap_or_double
-            || strong_oov_rot3
-            || strong_low_zipf_1edit)
-        && pred.target_zipf >= cur_z + 1.4
-    {
-        let kind = if pred.align.swap_xhand + pred.align.swap_shand > 0 {
-            "swap"
-        } else if pred.align.del_cnt > 0 && pred.align.dl_ops == 1 {
-            "omit"
-        } else if pred.align.ins_dbl_adj + pred.align.ins_adj + pred.align.ins_echo > 0
+        let threshold = scorer.threshold.max(0.82);
+        let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
+        let tgt_lm = lm.mean_log_prob(&pred.target);
+        let delta_lm = tgt_lm - cur_lm;
+        let first_match = lower.chars().next() == pred.target.chars().next();
+        let strong_oov_1edit = cur_z == 0.0
+            && first_match
             && pred.align.dl_ops == 1
+            && pred.align.cost <= 0.85
+            && pred.target_zipf >= 4.0
+            && delta_lm >= 0.65
+            && pred.prob >= 0.65
+            && pred.runner_up_align.map_or(true, |r| {
+                r.cost >= pred.align.cost + 0.30 || pred.target_zipf >= pred.runner_up_zipf + 1.5
+            });
+        let strong_oov_swap_or_double = cur_z == 0.0
+            && first_match
+            && pred.align.cost <= 0.90
+            && (pred.align.swap_xhand + pred.align.swap_shand > 0
+                || pred.align.ins_dbl_adj + pred.align.ins_echo + pred.align.del_dbl > 0)
+            && pred.target_zipf >= 4.2
+            && delta_lm >= 0.70
+            && pred.prob >= 0.60;
+        let strong_oov_rot3 = cur_z == 0.0
+            && clen >= 6
+            && first_match
+            && pred.align.rot3_cnt == 1
+            && pred.align.dl_ops == 2
+            && pred.align.cost <= 0.95
+            && pred.target_zipf >= 3.0
+            && delta_lm >= 0.75
+            && pred.prob >= 0.85
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_low_zipf_1edit = cur_z <= 2.8
+            && first_match
+            && pred.align.dl_ops == 1
+            && pred.align.del_dbl == 1
+            && pred.target_zipf >= 5.0
+            && pred.target_zipf >= cur_z + 2.6
+            && delta_lm >= 0.35
+            && pred.runner_up_align.map_or(true, |r| {
+                r.cost >= pred.align.cost + 0.25 || pred.target_zipf >= pred.runner_up_zipf + 1.5
+            });
+
+        // Guard against leading-char protected prefix false positives (e.g. `hjudgement` -> `judgement`)
+        let lead_protected = layout == Layout::Us
+            && !first_match
+            && pred.align.dl_ops == 1
+            && pred.target.chars().count() + 1 == clen
+            && US_LEAD_INS_PROTECTED.contains(chars[0])
+            && pred.prob < threshold;
+
+        if !lead_protected
+            && (pred.prob >= threshold
+                || strong_oov_1edit
+                || strong_oov_swap_or_double
+                || strong_oov_rot3
+                || strong_low_zipf_1edit)
+            && pred.target_zipf >= cur_z + 1.4
         {
-            "insert"
-        } else if pred.align.dl_ops >= 2 {
-            "edit2"
-        } else {
-            "sub"
-        };
-        return make_decision(
-            layout,
-            &raw,
-            lead,
-            core,
-            trail,
-            &pred.target,
-            kind,
-            format!(
-                "typo:{kind}(p={:.2}, z:{cur_z:.1}->{:.1}, cost={:.2})",
-                pred.prob, pred.target_zipf, pred.align.cost
-            ),
-        );
+            let kind = if pred.align.swap_xhand + pred.align.swap_shand > 0 {
+                "swap"
+            } else if pred.align.del_cnt > 0 && pred.align.dl_ops == 1 {
+                "omit"
+            } else if pred.align.ins_dbl_adj + pred.align.ins_adj + pred.align.ins_echo > 0
+                && pred.align.dl_ops == 1
+            {
+                "insert"
+            } else if pred.align.dl_ops >= 2 {
+                "edit2"
+            } else {
+                "sub"
+            };
+            return make_decision(
+                layout,
+                &raw,
+                lead,
+                core,
+                trail,
+                &pred.target,
+                kind,
+                format!(
+                    "typo:{kind}(p={:.2}, z:{cur_z:.1}->{:.1}, cost={:.2})",
+                    pred.prob, pred.target_zipf, pred.align.cost
+                ),
+            );
+        }
+
+        // Contextual OOV rescue using ContextGRU-LM when MLP is borderline
+        if !prev_words.is_empty() && cur_z == 0.0 && pred.prob >= 0.45 && pred.align.cost <= 1.2 {
+            if let Some(ctx) = det.ctx(layout) {
+                let cands = vec![lower.clone(), pred.target.clone()];
+                let scores = ctx.score_candidates(prev_words, &cands, &[]);
+                if scores.len() == 2 && (scores[1] - scores[0]) >= 3.5 && scores[1] >= -10.5 {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &pred.target,
+                        "ctx",
+                        format!(
+                            "typo:ctx(p={:.2}, gain={:+.1}, lp={:.1})",
+                            pred.prob,
+                            scores[1] - scores[0],
+                            scores[1]
+                        ),
+                    );
+                }
+            }
+        }
     }
 
-    // Contextual OOV rescue using ContextGRU-LM when MLP is borderline
-    if !prev_words.is_empty() && cur_z == 0.0 && pred.prob >= 0.45 && pred.align.cost <= 1.2 {
-        if let Some(ctx) = det.ctx(layout) {
-            let cands = vec![lower.clone(), pred.target.clone()];
-            let scores = ctx.score_candidates(prev_words, &cands, &[]);
-            if scores.len() == 2 && (scores[1] - scores[0]) >= 3.5 && scores[1] >= -10.5 {
-                return make_decision(
-                    layout,
-                    &raw,
-                    lead,
-                    core,
-                    trail,
-                    &pred.target,
-                    "ctx",
-                    format!(
-                        "typo:ctx(p={:.2}, gain={:+.1}, lp={:.1})",
-                        pred.prob,
-                        scores[1] - scores[0],
-                        scores[1]
-                    ),
-                );
-            }
+    // Contextual rescue for rare web-noise words (0 < cur_z <= 2.0) that fell through OOV rules
+    // (e.g. `and weer` -> `were`, `i anm` -> `am`, `confirm you relased` -> `released`)
+    if layout == Layout::Us
+        && !prev_words.is_empty()
+        && cur_z > 0.0
+        && cur_z <= 2.0
+        && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false)
+    {
+        if let Some(ctx_dec) = try_context_real_word_fix(
+            det, &raw, lead, core, trail, &lower, cur_z, layout, prev_words,
+        ) {
+            return Some(ctx_dec);
         }
     }
 
