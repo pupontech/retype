@@ -356,12 +356,38 @@ fn fixes_webnoise_ctx_and_contraction_adj_sub_safely() {
         (&["a"][..], "mullion"),
         (&["the", "landing"][..], "pge"),
         (&["looks", "like"][..], "thae"),
+        (&["the"][..], "bog"),
+        (&["to"][..], "foo"),
+        (&["the"][..], "aft"),
+        (&["a", "good"][..], "dea?"),
+        (&["got"][..], "id'd"),
     ] {
         let prev_v: Vec<String> = prev.iter().map(|s| s.to_string()).collect();
         let ks = string_to_keystrokes(safe, Layout::Us).unwrap();
         assert!(
             det.suggest_minor_typo(&ks, Layout::Us, &prev_v).is_none(),
             "Must not rewrite safe word/possessive {prev:?} {safe:?}"
+        );
+    }
+
+    // #216/#217: 3-char high-confidence contextual real-word slip (`i'd like tot` -> `to`)
+    // and leading-'a' web-noise missing-space split (`agood` -> `a good`), protecting `abased`/`abetter`.
+    let k_tot = string_to_keystrokes("tot", Layout::Us).unwrap();
+    let td_tot = det
+        .suggest_minor_typo(&k_tot, Layout::Us, &["i'd".into(), "like".into()])
+        .expect("Expected 'i'd like tot' -> 'to'");
+    assert_eq!(td_tot.to_text, "to");
+
+    let k_agood = string_to_keystrokes("agood", Layout::Us).unwrap();
+    let td_agood = det
+        .suggest_missing_space_typo(&k_agood, Layout::Us)
+        .expect("Expected 'agood' -> 'a good'");
+    assert_eq!(td_agood.to_text, "a good");
+    for safe_a in ["abased", "abetter"] {
+        let ks_a = string_to_keystrokes(safe_a, Layout::Us).unwrap();
+        assert!(
+            det.suggest_missing_space_typo(&ks_a, Layout::Us).is_none(),
+            "Must not split real word {safe_a:?}"
         );
     }
 }

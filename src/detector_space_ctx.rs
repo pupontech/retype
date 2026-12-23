@@ -2984,20 +2984,28 @@ pub fn suggest_missing_space_typo(
             }
         }
 
-        // Leading 'a' + singular consonant-initial word ('ascene' -> 'a scene', 'afew' -> 'a few')
+        // Leading 'a' + singular consonant-initial word ('ascene' -> 'a scene', 'afew' -> 'a few', 'agood' -> 'a good')
+        let webnoise_leading_a = cur_z > 0.0 && cur_z <= 1.85 && low_len >= 5 && w_lm <= -2.45;
         if best.is_none()
             && !is_title
             && low_len >= 4
             && low.as_bytes()[0] == b'a'
             && !matches!(low.as_bytes()[1], b'a' | b'e' | b'i' | b'o' | b'u')
             && !low.ends_with('s')
-            && ((cur_z == 0.0 && low_len >= 5 && w_lm <= -2.25) || (cur_z <= 2.2 && w_lm <= -3.40))
+            && ((cur_z == 0.0 && low_len >= 5 && w_lm <= -2.25)
+                || (cur_z <= 2.2 && w_lm <= -3.40)
+                || webnoise_leading_a)
         {
             let b_la = &low[1..];
             let zb_la = wf.zipf(b_la);
-            let strict_short_a = cur_z > 0.0 || low_len == 4;
-            let min_zb_la = if strict_short_a { 5.2 } else { 4.8 };
-            let min_dlm_la = if strict_short_a { 0.80 } else { 0.05 };
+            let strict_short_a = (cur_z > 0.0 && w_lm <= -3.40) || low_len == 4;
+            let (min_zb_la, min_dlm_la) = if strict_short_a {
+                (5.2, 0.80)
+            } else if webnoise_leading_a {
+                (6.0, 0.30)
+            } else {
+                (4.8, 0.05)
+            };
             if zb_la >= min_zb_la {
                 let za_la = wf.zipf("a");
                 let dlm_la = ((lm.mean_log_prob("a") + lm.mean_log_prob(b_la) * b_la.len() as f32)

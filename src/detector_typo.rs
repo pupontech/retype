@@ -618,8 +618,11 @@ fn try_context_real_word_fix(
         return None;
     }
     let is_webnoise = cur_z <= 2.0;
-    let min_z_gap = if cur_z >= 3.5 || is_webnoise { 2.5 } else { 1.8 };
-    let (min_gain, min_best_lp) = if cur_z >= 3.5 {
+    let is_short3_real = !is_webnoise && lower.chars().count() == 3;
+    let min_z_gap = if cur_z >= 3.5 || is_webnoise || is_short3_real { 2.5 } else { 1.8 };
+    let (min_gain, min_best_lp) = if is_short3_real {
+        (10.0, -3.0)
+    } else if cur_z >= 3.5 {
         (11.0, -5.0)
     } else if is_webnoise {
         (7.5, -8.0)
@@ -1008,9 +1011,10 @@ fn suggest_minor_typo_inner(
         if layout == Layout::Us
             && !is_title
             && !prev_words.is_empty()
-            && cur_z > 0.0
-            && cur_z <= 2.0
-            && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false)
+            && ((cur_z > 0.0
+                && cur_z <= 2.0
+                && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false))
+                || cur_z >= 3.05)
         {
             if let Some(ctx_dec) = try_context_real_word_fix(
                 det, &raw, lead, core, trail, &lower, cur_z, layout, prev_words,
