@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::keycodes::{
     KeyStroke, Layout, EV_KEY, EV_SYN, KEY_BACKSPACE, KEY_KEYBOARD, KEY_LEFTMETA, KEY_LEFTSHIFT,
@@ -251,6 +251,7 @@ fn device_has_qwerty_keys(fd: RawFd) -> bool {
 pub struct InputMonitor {
     pub devices: Vec<KeyboardDevice>,
     pub permission_errors: Vec<String>,
+    last_dev_input_mtime: Option<SystemTime>,
 }
 
 impl InputMonitor {
@@ -258,13 +259,18 @@ impl InputMonitor {
         Self {
             devices: Vec::new(),
             permission_errors: Vec::new(),
+            last_dev_input_mtime: None,
         }
     }
 
-    pub fn scan(&mut self, grab: bool) {
+    pub fn scan(&mut self, grab: bool) -> usize {
         self.permission_errors.clear();
+        self.last_dev_input_mtime = fs::metadata("/dev/input")
+            .and_then(|m| m.modified())
+            .ok();
+        let before = self.devices.len();
         let Ok(entries) = fs::read_dir("/dev/input") else {
-            return;
+            return 0;
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -316,6 +322,27 @@ impl InputMonitor {
                 Err(_) => {}
             }
         }
+        self.devices.len().saturating_sub(before)
+    }
+
+    pub fn rescan_if_changed(&mut self, grab: bool) -> usize {
+        let cur_mtime = fs::metadata("/dev/input")
+            .and_then(|m| m.modified())
+            .ok();
+        if cur_mtime.is_some() && cur_mtime == self.last_dev_input_mtime {
+            return 0;
+        }
+        let added = self.scan(grab);
+        if added > 0 {
+            for dev in &self.devices[self.devices.len() - added..] {
+                eprintln!(
+                    "[INFO] Input device connected: {} ({})",
+                    dev.name,
+                    dev.path.display()
+                );
+            }
+        }
+        added
     }
 
     pub fn poll_events(&mut self, extra_fd: Option<RawFd>, timeout_ms: i32) -> (Vec<RawKeyEvent>, bool) {
@@ -347,24 +374,53 @@ impl InputMonitor {
         let dev_count = self.devices.len();
         let ev_size = std::mem::size_of::<InputEvent>();
         let mut raw_buf = [0u8; 24 * 64];
+        let mut disconnected: Vec<usize> = Vec::new();
         for i in 0..dev_count {
-            if (pfds[i].revents & libc::POLLIN) != 0 {
-                while let Ok(n) = self.devices[i].file.read(&mut raw_buf) {
-                    if n < ev_size {
-                        break;
-                    }
-                    for chunk in raw_buf[..n - (n % ev_size)].chunks_exact(ev_size) {
-                        let ev: InputEvent =
-                            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
-                        if ev.ev_type == EV_KEY {
-                            events.push(RawKeyEvent {
-                                code: ev.code,
-                                value: ev.value,
-                            });
+            let revents = pfds[i].revents;
+            let mut dead = (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+            if (revents & libc::POLLIN) != 0 {
+                loop {
+                    match self.devices[i].file.read(&mut raw_buf) {
+                        Ok(0) => {
+                            dead = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if n < ev_size {
+                                break;
+                            }
+                            for chunk in raw_buf[..n - (n % ev_size)].chunks_exact(ev_size) {
+                                let ev: InputEvent = unsafe {
+                                    std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent)
+                                };
+                                if ev.ev_type == EV_KEY {
+                                    events.push(RawKeyEvent {
+                                        code: ev.code,
+                                        value: ev.value,
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            dead = true;
+                            break;
                         }
                     }
                 }
             }
+            if dead {
+                disconnected.push(i);
+            }
+        }
+        for i in disconnected.into_iter().rev() {
+            let dev = self.devices.remove(i);
+            eprintln!(
+                "[INFO] Input device disconnected: {} ({})",
+                dev.name,
+                dev.path.display()
+            );
         }
         let extra_ready = extra_fd.is_some() && (pfds[dev_count].revents & libc::POLLIN) != 0;
         (events, extra_ready)
@@ -485,4 +541,35 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         }
     });
     let _ = CString::new(title);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    #[test]
+    fn poll_events_drops_disconnected_device_without_spinning() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) }, 0);
+        let reader = unsafe { File::from_raw_fd(fds[0]) };
+        let writer = unsafe { File::from_raw_fd(fds[1]) };
+        drop(writer); // triggers POLLHUP on reader
+
+        let mut monitor = InputMonitor::new();
+        monitor.devices.push(KeyboardDevice {
+            path: PathBuf::from("/dev/input/event_test"),
+            name: "disconnected-test-kbd".to_string(),
+            file: reader,
+            grabbed: false,
+        });
+
+        let (events, extra_ready) = monitor.poll_events(None, 50);
+        assert!(events.is_empty());
+        assert!(!extra_ready);
+        assert!(
+            monitor.devices.is_empty(),
+            "disconnected device must be removed so poll() does not busy-loop"
+        );
+    }
 }

@@ -1312,7 +1312,16 @@ impl RetypeDaemon {
         );
 
         install_signal_handlers();
+        let mut last_rescan = Instant::now();
         while self.running.load(Ordering::SeqCst) && !GLOBAL_STOP.load(Ordering::SeqCst) {
+            if last_rescan.elapsed() >= Duration::from_secs(2) {
+                last_rescan = Instant::now();
+                if monitor.rescan_if_changed(true) > 0
+                    || monitor.devices.len() != backend.kb_names.len()
+                {
+                    backend.kb_names = monitor.devices.iter().map(|d| d.name.clone()).collect();
+                }
+            }
             // Sync any tray toggle changes back into daemon state
             let te = tray_enabled_flag.load(Ordering::SeqCst);
             if te != self.enabled {
