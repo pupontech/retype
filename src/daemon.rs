@@ -660,6 +660,16 @@ impl RetypeDaemon {
                     | crate::keycodes::KEY_E
             );
 
+        // Any non-shift modifier chord (Ctrl+Backspace, Ctrl+V, Ctrl+Z, Alt+Tab, etc.)
+        // invalidates previous-word tracking so follow-up words never over-backspace
+        // a deleted or out-of-position word (e.g. `solution fro <Ctrl+BS>that `).
+        if val == 1 && self.held_non_shift_mod {
+            self.clear_word();
+            self.prev_word_entry = None;
+            self.prev_ambig_words.clear();
+            self.prev_words.clear();
+        }
+
         // Keyboard shortcut auto-switch in Hebrew: chord/Alt shortcuts (e.g. Ctrl+x l, Alt+<letter>) -> switch to US
         if val == 1
             && self.enabled
@@ -1698,5 +1708,25 @@ mod tests {
         let mut backend = MockBackend::new(Layout::Us);
         type_text(&mut daemon, &mut backend, "if theroughput ");
         assert_eq!(backend.screen, "if throughput ");
+    }
+
+    #[test]
+    fn ctrl_backspace_clears_prev_word_entry_no_over_backspace() {
+        // #210: `solution fro <Ctrl+BS>that ` must NOT trigger trigram `fro that` -> `for that`
+        // and over-backspace into `solution `.
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "a solution fro ");
+        // Simulate Ctrl+Backspace deleting `fro ` in the editor
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 0 }, &mut backend);
+        // Simulate what the editor actually did on Ctrl+Backspace (deleted `fro `)
+        backend.screen = "a solution ".to_string();
+        assert!(daemon.prev_word_entry.is_none());
+
+        type_text(&mut daemon, &mut backend, "that ");
+        assert_eq!(backend.screen, "a solution that ");
     }
 }
