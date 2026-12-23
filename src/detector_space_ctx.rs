@@ -1241,6 +1241,18 @@ fn resolve_oov(
     let margin = nc1 - top2_nc;
     let nc_gain = nc1 - lp_typ;
 
+    // Never let a 2+-edit neural-oov candidate (e.g. `theroughput` -> `throughout`)
+    // override a clean 1-edit attested dictionary word (`throughput`) that only lost
+    // because it is rarer or OOV in the small ContextGRULM vocabulary.
+    if al1.dl_ops >= 2
+        && scored
+            .iter()
+            .skip(1)
+            .any(|(_, _, _, _, z, al)| al.dl_ops == 1 && *z >= 3.0 && al.cost + 0.35 <= al1.cost)
+    {
+        return None;
+    }
+
     // Protect lowercase missed-space merges of 'i' + attested English word
     if layout == Layout::Us
         && cur_z == 0.0

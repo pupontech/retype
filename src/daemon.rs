@@ -106,7 +106,6 @@ pub struct RetypeDaemon {
     held_shift: bool,
     held_non_shift_mod: bool,
     held_mods: FxHashSet<u16>,
-    shortcut_restore_layout: Option<Layout>,
     last_space_at: Option<Instant>,
     last_unshifted_sym: Option<(u16, Instant)>,
     last_typo_fix: Option<(String, String, Instant)>,
@@ -154,7 +153,6 @@ impl RetypeDaemon {
             held_shift: false,
             held_non_shift_mod: false,
             held_mods: FxHashSet::default(),
-            shortcut_restore_layout: None,
             last_space_at: None,
             last_unshifted_sym: None,
             last_typo_fix: None,
@@ -619,15 +617,6 @@ impl RetypeDaemon {
                 self.held_mods.remove(&code);
             }
             self.held_non_shift_mod = !self.held_mods.is_empty();
-            // Restore Hebrew layout after a Ctrl/Alt shortcut finishes
-            if val == 0 && self.held_mods.is_empty() {
-                if let Some(restore_lay) = self.shortcut_restore_layout.take() {
-                    backend.forward_raw(code, val);
-                    backend.switch_layout(restore_lay, self.config.switch_timeout_ms);
-                    eprintln!("[INFO] Shortcut restore [us -> {}]", restore_lay.as_str());
-                    return;
-                }
-            }
             if toggle_code == Some(code) && val == 1 {
                 let now = Instant::now();
                 if let Some(prev) = self.last_rshift_tap {
@@ -656,22 +645,38 @@ impl RetypeDaemon {
             self.just_selected_all = true;
         }
 
-        // Keyboard shortcut auto-switch in Hebrew: Ctrl+c/v/a/w/z or Alt+<letter> -> temporarily switch to US
+        // Pure in-field Ctrl editing/clipboard shortcuts (Ctrl+A/C/V/Z/Y/E without Shift/Alt/Meta)
+        // work natively in Hebrew across modern apps and never need a layout switch.
+        let is_pure_ctrl_edit_shortcut = !self.held_shift
+            && !self.held_mods.is_empty()
+            && self.held_mods.iter().all(|&m| crate::keycodes::is_ctrl_key(m))
+            && matches!(
+                code,
+                crate::keycodes::KEY_A
+                    | crate::keycodes::KEY_C
+                    | crate::keycodes::KEY_V
+                    | crate::keycodes::KEY_Z
+                    | crate::keycodes::KEY_Y
+                    | crate::keycodes::KEY_E
+            );
+
+        // Keyboard shortcut auto-switch in Hebrew: chord/Alt shortcuts (e.g. Ctrl+x l, Alt+<letter>) -> switch to US
         if val == 1
             && self.enabled
             && self.config.switch_on_shortcut
             && self.held_non_shift_mod
+            && !is_pure_ctrl_edit_shortcut
             && self.held_mods.iter().any(|&m| is_shortcut_switch_modifier(m))
             && !self.held_mods.iter().any(|&m| is_shortcut_exclude_modifier(m))
         {
             let cur_layout = backend.current_layout();
             if cur_layout != Layout::Us && is_layout_sensitive_key(code, cur_layout, Layout::Us) {
-                let mods_to_restore: Vec<u16> = self.held_mods.iter().copied().collect();
-                for &m in &mods_to_restore {
-                    backend.forward_raw(m, 0);
-                }
+                let released = backend.release_all_held();
+                let mods_to_restore: Vec<u16> = released
+                    .into_iter()
+                    .filter(|&c| is_shift_key(c) || is_non_shift_modifier(c))
+                    .collect();
                 if backend.switch_layout(Layout::Us, self.config.switch_timeout_ms) {
-                    self.shortcut_restore_layout = Some(cur_layout);
                     eprintln!(
                         "[INFO] Shortcut switch [{} -> us]: key={code}",
                         cur_layout.as_str()
@@ -679,6 +684,11 @@ impl RetypeDaemon {
                 }
                 for &m in &mods_to_restore {
                     backend.forward_raw(m, 1);
+                }
+                if !mods_to_restore.is_empty() {
+                    thread::sleep(Duration::from_secs_f64(
+                        (self.config.key_delay_ms / 1000.0).max(0.002),
+                    ));
                 }
             }
             backend.forward_raw(code, val);
@@ -726,6 +736,7 @@ impl RetypeDaemon {
                     self.just_selected_all = false;
                     self.buf_poisoned = false;
                     self.prev_words.clear();
+                    self.prev_word_entry = None;
                     self.prev_ambig_words.clear();
                 } else {
                     self.buf_poisoned = true;
@@ -1534,6 +1545,7 @@ mod tests {
     struct MockBackend {
         layout: Layout,
         screen: String,
+        layout_switches: usize,
     }
 
     impl MockBackend {
@@ -1541,6 +1553,7 @@ mod tests {
             Self {
                 layout,
                 screen: String::new(),
+                layout_switches: 0,
             }
         }
     }
@@ -1550,6 +1563,7 @@ mod tests {
             self.layout
         }
         fn switch_layout(&mut self, target: Layout, _timeout_ms: f64) -> bool {
+            self.layout_switches += 1;
             self.layout = target;
             true
         }
@@ -1635,5 +1649,54 @@ mod tests {
 
         // #131: must stay in US layout and NOT switch `(ak` -> `(של`
         assert_eq!(backend.layout, Layout::Us);
+    }
+
+    #[test]
+    fn ctrl_a_in_hebrew_does_not_switch_layout() {
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Il);
+
+        // Pure in-field editing shortcuts (Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+Z) in Hebrew must
+        // pass straight through without switching layouts or triggering Super+Space.
+        for key in [
+            crate::keycodes::KEY_A,
+            crate::keycodes::KEY_C,
+            crate::keycodes::KEY_V,
+            crate::keycodes::KEY_Z,
+        ] {
+            daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 1 }, &mut backend);
+            daemon.handle_event(KeyEvent { code: key, value: 1 }, &mut backend);
+            daemon.handle_event(KeyEvent { code: key, value: 0 }, &mut backend);
+            daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 0 }, &mut backend);
+        }
+        assert_eq!(backend.layout, Layout::Il);
+        assert_eq!(backend.layout_switches, 0);
+
+        // #187/#188: Ctrl+A followed by Backspace clears selection without poisoning word_buf
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: crate::keycodes::KEY_A, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: crate::keycodes::KEY_A, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend);
+        assert_eq!(backend.layout, Layout::Il);
+        assert_eq!(backend.layout_switches, 0);
+        assert!(!daemon.buf_poisoned);
+
+        // Chord shortcut Ctrl+X in Hebrew still switches to US and stays in US for follow-up chord key
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: crate::keycodes::KEY_X, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: crate::keycodes::KEY_X, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 0 }, &mut backend);
+        assert_eq!(backend.layout, Layout::Us);
+        assert_eq!(backend.layout_switches, 1);
+    }
+
+    #[test]
+    fn theroughput_fixes_to_throughput_not_throughout() {
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "if theroughput ");
+        assert_eq!(backend.screen, "if throughput ");
     }
 }

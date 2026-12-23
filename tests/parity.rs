@@ -304,4 +304,17 @@ fn guards_bets_and_fixes_blocerk_offten_yhou() {
             "Must not touch real 4-char word/name: {safe}"
         );
     }
+
+    // #171: 2-edit neural-oov rival (`throughout`) must never override a clean 1-edit
+    // dictionary word (`throughput`) on `if theroughput`.
+    let k_if = string_to_keystrokes("if", Layout::Us).unwrap();
+    let k_tp = string_to_keystrokes("theroughput", Layout::Us).unwrap();
+    assert!(
+        det.suggest_context_typo(&k_if, &k_tp, Layout::Us, &[]).is_none(),
+        "resolve_oov must not override 1-edit 'throughput' with 2-edit 'throughout'"
+    );
+    let td_tp = det
+        .suggest_minor_typo(&k_tp, Layout::Us, &["if".into()])
+        .expect("Expected 'theroughput' -> 'throughput'");
+    assert_eq!(td_tp.to_text, "throughput");
 }
