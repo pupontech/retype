@@ -1,5 +1,7 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 //! CLI entrypoint for the Rust `retype` binary.
 
+mod gui;
 use std::env;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -18,10 +20,12 @@ fn print_help() {
          \n\
          Usage:\n\
          \x20 retype run                 Run the background daemon in the foreground\n\
+         \x20 retype ui                  Open the Retype dashboard\n\
          \x20 retype test <text>         Dry-run test layout detection and typo fixes offline\n\
          \x20 retype bench               Benchmark startup, detection, and typo latency\n\
          \x20 retype status              Show running daemon status\n\
          \x20 retype toggle|pause|resume Control running daemon\n\
+         \x20 retype switching on|off    Enable or disable Hebrew/English layout switching\n\
          \x20 retype typos on|off        Enable or disable minor typo fixes\n\
          \x20 retype updates on|off      Enable or disable periodic update checks\n\
          \x20 retype reports             List saved local issue reports\n\
@@ -183,7 +187,9 @@ fn cmd_status() -> ExitCode {
         }
     }
     println!("Model:        {}", resp["model"].as_str().unwrap_or("?"));
-    println!("Switches:     {}", resp["switch_count"]);
+    println!("This session: {}", resp["switch_count"]);
+    println!("All-time:     {} ({} typos, {} layout switches)",
+        resp["correction_count"], resp["typo_count"], resp["layout_count"]);
     ExitCode::SUCCESS
 }
 
@@ -236,9 +242,63 @@ fn cmd_systemd(action: &str) -> ExitCode {
     }
 }
 
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
+fn attach_parent_console() {}
+
+fn run_daemon() -> ExitCode {
+    let cfg = Config::load();
+    match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ui(popup: bool) -> ExitCode {
+    match gui::run(popup) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Cannot open Retype: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            return if send_ipc("status").is_some() {
+                run_ui(false)
+            } else {
+                run_daemon()
+            };
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            print_help();
+            return ExitCode::SUCCESS;
+        }
+    }
+    let is_gui_or_daemon = matches!(args[0].as_str(), "ui" | "gui" | "run");
+    if !is_gui_or_daemon {
+        attach_parent_console();
+    }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return ExitCode::SUCCESS;
     }
@@ -247,16 +307,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match args[0].as_str() {
-        "run" => {
-            let cfg = Config::load();
-            match RetypeDaemon::new(cfg).and_then(|mut d| d.run()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        "ui" | "gui" => run_ui(args.get(1).is_some_and(|arg| arg == "--popup")),
+        "run" => run_daemon(),
         "test" => cmd_test(&args[1..]),
         "bench" => cmd_bench(),
         "status" => cmd_status(),
@@ -269,6 +321,18 @@ fn main() -> ExitCode {
                 eprintln!("retype daemon is not running.");
                 ExitCode::FAILURE
             }
+        }
+        "switching" if args.len() >= 2 => {
+            let command = format!("switching {}", args[1]);
+            let mut cfg = Config::load();
+            if !cfg.apply_setting(&command) {
+                eprintln!("Usage: retype switching on|off");
+                return ExitCode::FAILURE;
+            }
+            let _ = cfg.save();
+            let _ = send_ipc(&command);
+            println!("Hebrew/English switching: {}", if cfg.layout_switching { "ON" } else { "OFF" });
+            ExitCode::SUCCESS
         }
         "typos" if args.len() >= 2 => {
             let mut cfg = Config::load();

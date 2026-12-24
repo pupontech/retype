@@ -6,7 +6,7 @@
 
 ![retype demo showing instant English-to-Hebrew layout switching (akuo ,usv/ to שלום תודה.), English-only autocorrect (this wroks for yuo to this works for you), and zero false positives on code (const user_id = 42)](docs/demo.gif)
 
-`retype` is a ~3 MB native Rust binary that runs 100% locally in the background with sub-millisecond inference (<1 ms worst-case, ~0.5 ms typical, ~260 ms startup with all indexes pre-warmed). Zero runtime dependencies, no lag spikes, and no cloud calls. It runs small neural models (**`CharGRU-LM` + `TypoMLP` + `ContextGRU-LM` + `wordfreq`**) and works out of the box in two ways:
+`retype` is a native Rust application that runs 100% locally in the background. It runs small neural models (**`CharGRU-LM` + `TypoMLP` + `ContextGRU-LM` + `wordfreq`**) and works out of the box in two ways:
 
 - **English-only local autocorrect:** If you only have an English keyboard layout installed, `retype` fixes physical keyboard typos, spelling slips, missing spaces, and real-word context errors (`wroks` → `works`, `definately` → `definitely`, `where ware you` → `where are you`) with zero false positives on slang, URLs, and code, without ever switching layouts.
 - **Automatic English ↔ Hebrew layout switching:** If you also have Hebrew installed, `retype` detects wrong-layout typing (`us` ↔ `il`) live mid-word, deletes the mistyped characters, switches your OS layout, and replays the exact physical keystrokes, including mid-sentence bilingual switching and multi-word prefix back-correction.
@@ -31,7 +31,7 @@ See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-f
 - **Zero-FP neural & contextual typo fixes (opt-out):**
   - Enabled by default (`minor_typo_correction: true`) and toggleable anytime from the taskbar or `retype typos off`. Uses physical keyboard alignment, keystroke overlap timing, and `ContextGRU-LM` to fix rollovers (`wroks` → `works`), omissions (`personal assitance` → `personal assistance`), and real-word context slips (`where ware you` → `where are you`, `humans shoud be` → `humans should be`, `זה מבאמת` → `זה באמת`) without touching slang, code, or real words.
 - **Taskbar / menu bar icon & customizable keyboard toggle (all OSes):**
-  - Native zero-dependency tray icon on **Linux** (GNOME/KDE/Waybar StatusNotifierItem), **macOS** (menu bar `NSStatusBar`), and **Windows** (system tray) to pause/resume, opt out of typo fixes, pick a keyboard-only toggle key (Double-tap Right/Left Shift, Right/Left Ctrl, Right Alt, Scroll Lock, Pause, or Disabled), or quit cleanly.
+  - Native tray icon on **Linux** (GNOME/KDE/Waybar StatusNotifierItem), **macOS** (menu bar `NSStatusBar`), and **Windows** (system tray) to pause/resume, toggle layout switching and typo fixes separately, pick a keyboard-only toggle key (Double-tap Right/Left Shift, Right/Left Ctrl, Right Alt, Scroll Lock, Pause, or Disabled), or quit cleanly.
 - **Fast-typing & rollover safe:** Single-stream `EVIOCGRAB → uinput` pass-through on Linux guarantees zero race conditions even at 200 WPM overlapping rollover.
 - **Cross-platform (Linux, macOS, Windows):**
   - **Linux (GNOME Wayland):** Native `evdev` + `uinput` pass-through + live `IBus` (with USB/Bluetooth keyboard hotplugging).
@@ -78,6 +78,18 @@ cargo build --release
 ```
 No administrator privileges required.
 
+## Dashboard
+
+Start the daemon with `retype run`. Choose **Open dashboard** from its tray menu or run `retype ui` in another terminal. On Windows, left-click the tray icon to open the dashboard and right-click it for the menu. Opening the dashboard again brings the existing window forward.
+
+The dashboard shows the current keyboard layout, status, session count and lifetime totals. Use **Overview** or **Settings** to toggle **Hebrew / English switching**, **Minor typo fixes** and popups separately. **Settings** also changes the toggle and report keys. When the daemon is offline, preference changes take effect the next time it starts.
+
+Use **Start at Login** in the tray menu to change the system startup setting where supported.
+
+**Corrections** holds the 50 most recent fixes in memory. **Clear recent** empties the list and keeps the totals. Numeric counters are saved every five corrections and on orderly shutdown. Issue reports have separate storage.
+
+**Preview popup** shows a sample without changing the counters. Closing the dashboard leaves correction popups and the daemon running. Disable popups in **Overview** or quit Retype from the tray. The dashboard and popups use egui and require a graphical session with OpenGL support.
+
 ## Update
 
 ### Linux
@@ -102,8 +114,10 @@ Pulls the latest commits and rebuilds; restart your running `retype.exe run` pro
 ## CLI Commands
 
 ```bash
-retype status             # Live daemon status, toggle key, typo fixes, keyboards, recent switches
+retype ui                 # Dashboard, settings and recent corrections
+retype status             # Live daemon status, layout and counts
 retype toggle             # Pause or resume auto-switching
+retype switching on|off   # Turn Hebrew/English layout switching on or off without affecting typo fixes
 retype typos off|on       # Opt out of (or re-enable) minor single-char typo fixes
 retype hotkey list        # List keyboard-only toggle key options (or set e.g. `retype hotkey double_lshift`)
 retype ignore <word>      # Never auto-switch or typo-fix a specific word
