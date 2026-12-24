@@ -145,6 +145,11 @@ impl LanguageDetector {
             crate::detector_switch::prefix_index(wf, layout);
         }
 
+        // These common abbreviations otherwise look like a layout switch or a
+        // transposition. Use the same protection as words ignored by the user.
+        let mut ignore_words = ignore_words;
+        ignore_words.extend(["tbh", "sdk", "otp"].map(String::from));
+
         Ok(Self {
             min_word_length: min_word_length.max(2),
             wf_en,
