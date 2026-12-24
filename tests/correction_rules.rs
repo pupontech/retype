@@ -60,6 +60,10 @@ fn ambiguous_words_names_and_abbreviations_are_left_alone() {
             "{word}"
         );
     }
+
+    // Standalone `tbh` stays English, but still back-corrects to `אני` before Hebrew.
+    let tbh_keys = string_to_keystrokes("tbh", Layout::Us).unwrap();
+    assert!(detector.should_back_correct(&tbh_keys, Layout::Us, Layout::Il));
 }
 
 #[test]

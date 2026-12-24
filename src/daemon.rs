@@ -1504,7 +1504,7 @@ impl RetypeDaemon {
                 self.monitor.trigger_withheld()
             }
             fn release_trigger(&mut self) {
-                self.monitor.end_hold();
+                self.monitor.release_trigger();
             }
             fn replace_batch(&mut self, backspaces: usize, keys: &[KeyStroke], pending: &[KeyEvent]) -> bool {
                 let pending: Vec<_> =
@@ -1532,11 +1532,13 @@ impl RetypeDaemon {
         self.start_update_checker();
 
         eprintln!("[INFO] retype (Rust v{VERSION}) started on Windows");
+        backend.monitor.set_enabled(self.enabled);
         while self.running.load(Ordering::SeqCst) {
             // One at a time, so a correction can tell which events are still waiting.
             let mut next = backend.monitor.poll(Duration::from_millis(50));
             while let Some(ev) = next {
                 self.handle_event(KeyEvent { code: ev.code, value: ev.value }, &mut backend);
+                backend.monitor.set_enabled(self.enabled);
                 next = backend.monitor.poll(Duration::ZERO);
             }
         }
@@ -1927,6 +1929,9 @@ mod tests {
         fn end_hold(&mut self) {
             assert!(self.holding);
             self.holding = false;
+            if self.enter_withheld && self.queue.iter().any(|ev| ev.code == KEY_ENTER && ev.value == 1) {
+                return;
+            }
             if std::mem::take(&mut self.enter_withheld) {
                 self.insert(KEY_ENTER, false);
             }
@@ -2078,24 +2083,34 @@ mod tests {
 
     #[test]
     fn a_word_ended_by_enter_is_fixed_only_before_the_app_gets_enter() {
-        for (typed, fixed) in [("teh\n", "the\n"), ("akuo\n", "שלום\n"), ("hello\n", "hello\n")] {
-            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(PASSIVE));
-            app.press(typed);
-            daemon.run(&mut app);
-            assert_eq!(app.text, fixed);
+        for mid_word_switch in [false, true] {
+            for (typed, fixed) in [("teh\n", "the\n"), ("akuo\n", "שלום\n"), ("hello\n", "hello\n")] {
+                let (mut daemon, mut app) =
+                    (TestDaemon::new(mid_word_switch), FakeBackend::new(PASSIVE));
+                app.press(typed);
+                daemon.run(&mut app);
+                assert_eq!(app.text, fixed, "mid_word_switch={mid_word_switch} typed={typed:?}");
 
-            // Enter got there first (say the hold ran out): the text may already be sent.
-            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(PASSIVE));
-            app.withholds_enter = false;
-            app.press(typed);
-            daemon.run(&mut app);
-            assert_eq!((app.text.as_str(), app.batches), (typed, 0));
+                // Enter got there first (say the hold ran out): the text may already be sent.
+                let (mut daemon, mut app) =
+                    (TestDaemon::new(mid_word_switch), FakeBackend::new(PASSIVE));
+                app.withholds_enter = false;
+                app.press(typed);
+                daemon.run(&mut app);
+                assert_eq!((app.text.as_str(), app.batches), (typed, 0));
 
-            let (mut daemon, mut app) = (TestDaemon::new(false), FakeBackend::new(false));
-            app.press(typed);
-            daemon.run(&mut app);
-            assert_eq!(app.text, fixed);
+                let (mut daemon, mut app) = (TestDaemon::new(mid_word_switch), FakeBackend::new(false));
+                app.press(typed);
+                daemon.run(&mut app);
+                assert_eq!(app.text, fixed);
+            }
         }
+
+        // An earlier aborted fix must not prematurely release a queued withheld Enter.
+        let (mut daemon, mut app) = (TestDaemon::new(true), FakeBackend::new(PASSIVE));
+        app.press("teh akuo\n");
+        daemon.run(&mut app);
+        assert_eq!(app.text, "teh שלום\n");
     }
 
     #[test]

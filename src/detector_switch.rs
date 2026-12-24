@@ -855,6 +855,12 @@ impl LanguageDetector {
         if self.ignore_words.contains(&cur_core.to_lowercase()) {
             return None;
         }
+        // Common short English abbreviations that map to Hebrew words (`tbh` -> `אני`,
+        // `sdk` -> `דגל`): skip standalone auto-switch while still allowing
+        // `should_back_correct` to rescue them when followed by Hebrew words.
+        if current_layout == Layout::Us && matches!(cur_core.to_lowercase().as_str(), "tbh" | "sdk") {
+            return None;
+        }
 
         let scores = self.score_all(eval_keys, available_layouts);
         let cur_score = scores.iter().find(|s| s.layout == current_layout)?;

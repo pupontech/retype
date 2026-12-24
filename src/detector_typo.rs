@@ -815,6 +815,9 @@ fn suggest_minor_typo_inner(
     {
         return None;
     }
+    if layout == Layout::Us && matches!(lower.as_str(), "tbh" | "sdk" | "otp") {
+        return None;
+    }
     if lower.contains('"') {
         return None;
     }
