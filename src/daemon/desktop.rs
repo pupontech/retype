@@ -8,6 +8,10 @@ pub(super) struct Desktop {
     messages: Receiver<String>,
     popups: crate::popup::Publisher,
     seen: u64,
+    /// Start-at-Login as last read from the system. Reading it runs a process, so it is
+    /// read at startup and after each toggle, not on every tick.
+    autostart_supported: bool,
+    autostart_enabled: Arc<AtomicBool>,
 }
 
 impl RetypeDaemon {
@@ -30,7 +34,14 @@ impl RetypeDaemon {
 
 impl Desktop {
     pub(super) fn new(daemon: &RetypeDaemon, layout: Layout) -> Self {
-        let state = Arc::new(Mutex::new(daemon.tray_state(layout)));
+        let autostart_supported = crate::autostart::is_autostart_supported();
+        let autostart_enabled =
+            Arc::new(AtomicBool::new(autostart_supported && crate::autostart::is_autostart_enabled()));
+        let mut initial = daemon.tray_state(layout);
+        initial.autostart_supported = autostart_supported;
+        initial.autostart_enabled = autostart_enabled.load(Ordering::SeqCst);
+        let state = Arc::new(Mutex::new(initial));
+        let autostart = autostart_enabled.clone();
         let snapshot = state.clone();
         let (toggle, actions) = mpsc::channel();
         let switching = toggle.clone();
@@ -65,7 +76,15 @@ impl Desktop {
                     }
                 });
             }),
-            set_autostart: None,
+            set_autostart: autostart_supported.then(|| -> Arc<dyn Fn(bool) + Send + Sync> {
+                Arc::new(move |v| {
+                    if !crate::autostart::set_autostart(v) {
+                        eprintln!("[WARN] Could not turn Start at Login {}", if v { "on" } else { "off" });
+                    }
+                    // Show what the system now says, whether or not the change worked.
+                    autostart.store(crate::autostart::is_autostart_enabled(), Ordering::SeqCst);
+                })
+            }),
             open_accessibility_settings: None,
             set_report_hotkey: None,
             set_auto_report_on_edit: None,
@@ -109,6 +128,8 @@ impl Desktop {
             messages,
             popups: Default::default(),
             seen: 0,
+            autostart_supported,
+            autostart_enabled,
         }
     }
 
@@ -123,7 +144,9 @@ impl Desktop {
         if std::mem::take(&mut daemon.pending_tray_shake) {
             self.tray.shake();
         }
-        let next = daemon.tray_state(layout);
+        let mut next = daemon.tray_state(layout);
+        next.autostart_supported = self.autostart_supported;
+        next.autostart_enabled = self.autostart_enabled.load(Ordering::SeqCst);
         let mut state = self.state.lock().unwrap();
         if *state != next {
             *state = next;
