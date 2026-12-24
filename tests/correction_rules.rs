@@ -33,6 +33,15 @@ fn single_edits_survive_misleading_splits_and_suffixes() {
 #[test]
 fn ambiguous_words_names_and_abbreviations_are_left_alone() {
     let detector = detector();
+    for word in ["השירר", "כנונה"] {
+        let keys = string_to_keystrokes(word, Layout::Il).unwrap();
+        assert!(
+            detector
+                .suggest_minor_typo(&keys, Layout::Il, &[])
+                .is_none(),
+            "{word}"
+        );
+    }
     for word in [
         "baed", "sctors", "shippes", "hwo", "fomr", "elates", "blocage", "bilings", "gorilas",
         "comandos", "sotry", "tbh", "sdk", "otp",

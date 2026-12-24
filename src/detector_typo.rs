@@ -1320,7 +1320,15 @@ fn suggest_minor_typo_inner(
             if !protected
                 || (bz >= 4.2
                     && !det.ignore_words.contains(&best)
-                    && det.suggest_missing_space_typo(keys, layout).is_none())
+                    && det.suggest_missing_space_typo(keys, layout).is_none()
+                    // Possible inflections need stronger evidence when a
+                    // different common word is also just one edit away.
+                    && (!is_morph
+                        || dlm >= 0.50
+                        || !has_dl1_rival(
+                            &chars, &lower, &best, 3.5, &cands_rep, &cands_swap, &cands_omit,
+                            layout, wf,
+                        )))
             {
                 return make_decision(
                     layout,
