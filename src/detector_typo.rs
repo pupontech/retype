@@ -305,15 +305,17 @@ fn is_url_or_code_token(s: &str) -> bool {
 }
 
 fn strip_outer_punct(s: &str, layout: Layout) -> &str {
-    let trim_chars: &[char] = match layout {
-        Layout::Us => &[
-            '.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', '-',
-        ],
-        Layout::Il => &[
-            '.', '!', '?', ':', '"', '(', ')', '[', ']', '{', '}', '<', '>', '-',
-        ],
+    // Asymmetric lead/trail stripping: never strip trailing opening brackets `(`, `[`, `{`
+    // so code calls/indexing (`juxt(`, `foo[`, `bar{`) stay untouched.
+    let lead_chars: &[char] = match layout {
+        Layout::Us => &['.', ',', '!', '?', ';', ':', '"', '\'', '(', '[', '{', '<', '-'],
+        Layout::Il => &['.', '!', '?', ':', '"', '(', ')', '[', '{', '<', '-'],
     };
-    s.trim_matches(trim_chars)
+    let trail_chars: &[char] = match layout {
+        Layout::Us => &['.', ',', '!', '?', ';', ':', '"', '\'', ')', ']', '}', '>', '-'],
+        Layout::Il => &['.', '!', '?', ':', '"', ')', ']', '}', '>', '-'],
+    };
+    s.trim_start_matches(lead_chars).trim_end_matches(trail_chars)
 }
 
 fn is_valid_script(word: &str, layout: Layout) -> bool {
@@ -667,7 +669,7 @@ fn try_context_real_word_fix(
     let engine = det.typo_engine(layout);
     let aligned = engine.retrieve_and_align(lower, 8);
     let mut cands = vec![lower.to_string()];
-    let mut cand_meta: Vec<(String, f32, f32)> = Vec::new();
+    let mut cand_meta: Vec<(String, f32, f32, bool)> = Vec::new();
     for (w, z, al) in aligned {
         if al.dl_ops == 1
             && al.cost <= 0.90
@@ -675,8 +677,9 @@ fn try_context_real_word_fix(
             && (!is_webnoise || (al.sub_adj == 0 && al.sub_far == 0 && z >= 5.0))
             && !is_us_uk_spelling_twin(lower, &w)
         {
+            let is_dbl_adj_ins = al.ins_dbl_adj == 1 && al.cost <= 0.45 && z >= cur_z + 3.2;
             cands.push(w.clone());
-            cand_meta.push((w, z, al.cost));
+            cand_meta.push((w, z, al.cost, is_dbl_adj_ins));
         }
     }
     if cand_meta.is_empty() {
@@ -699,8 +702,13 @@ fn try_context_real_word_fix(
     let (best_lp, meta_idx) = best?;
     let gain = best_lp - cur_lp;
     let margin = best_lp - second_lp;
-    if gain >= min_gain && best_lp >= min_best_lp && (!is_webnoise || margin >= 3.0) {
-        let (ref target, tz, _) = cand_meta[meta_idx];
+    let (ref target, tz, _, is_dbl_adj_ins) = cand_meta[meta_idx];
+    let eff_min_gain = if !is_webnoise && cur_z < 3.05 && is_dbl_adj_ins {
+        8.5
+    } else {
+        min_gain
+    };
+    if gain >= eff_min_gain && best_lp >= min_best_lp && (!is_webnoise || margin >= 3.0) {
         if is_webnoise {
             let lm = det.lm(layout);
             if lm.mean_log_prob(target) - lm.mean_log_prob(lower) < 0.15 {
@@ -1940,6 +1948,57 @@ fn suggest_minor_typo_inner(
             }
         }
 
+        // US len == 6 low-Zipf web-noise internal omission (`supprt` -> `support`)
+        if layout == Layout::Us
+            && !is_title
+            && clen == 6
+            && cur_z > 0.0
+            && cur_z <= 1.2
+            && split_z < 3.0
+        {
+            let int6: FxHashSet<String> = cands_omit
+                .iter()
+                .filter(|c| c.starts_with(chars[0]) && c.ends_with(chars[5]))
+                .cloned()
+                .collect();
+            if let Some((best, bz, dlm)) = pick_best(
+                &int6,
+                &lower,
+                cur_z,
+                &mut cur_lm_cache,
+                wf,
+                lm,
+                5.2,
+                1.5,
+                4.0,
+                1.00,
+                None,
+            ) {
+                if !has_dl1_rival(
+                    &chars,
+                    &lower,
+                    &best,
+                    (bz - 1.3).max(2.5),
+                    &cands_rep,
+                    &cands_swap,
+                    &cands_omit,
+                    layout,
+                    wf,
+                ) {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &best,
+                        "omit",
+                        format!("typo:omit(int6-lowz, z:{cur_z:.1}->{bz:.1}, Δlm:{dlm:+.2})"),
+                    );
+                }
+            }
+        }
+
         // US len == 5 lowercase internal omission (`unque` -> `unique`)
         if layout == Layout::Us
             && !is_title
@@ -2274,6 +2333,73 @@ fn suggest_minor_typo_inner(
                 "spell",
                 format!("typo:spell(silent-e-ing, z:{cur_z:.1}->{bz:.1}, Δlm:{dlm:+.2})"),
             );
+        }
+    }
+
+    // Lowercase 4-char US internal adjacent-key fat-finger into ultra-high-freq 3-char word
+    // (`fopr` -> `for`, `ytou` -> `you`). Verified 0-FP on all 78k dictionary OOV words and foreign/code terms.
+    if layout == Layout::Us && !is_title && clen == 4 && cur_z == 0.0 && !is_morph {
+        let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
+        if cur_lm <= -3.20 {
+            let mut cands_ins4: FxHashSet<String> = FxHashSet::default();
+            for i in 1..3 {
+                if keys_adjacent(chars[i], chars[i - 1], Layout::Us)
+                    || keys_adjacent(chars[i], chars[i + 1], Layout::Us)
+                {
+                    let c = splice_delete(&chars, i);
+                    if c != lower {
+                        cands_ins4.insert(c);
+                    }
+                }
+            }
+            if let Some((best, bz, dlm)) = pick_best(
+                &cands_ins4,
+                &lower,
+                cur_z,
+                &mut cur_lm_cache,
+                wf,
+                lm,
+                6.4,
+                1.5,
+                6.4,
+                1.20,
+                Some(-2.10),
+            ) {
+                let del_swap_floor = (bz - 2.0).max(3.5);
+                let has_struct_rival = cands_rep
+                    .iter()
+                    .chain(cands_swap.iter())
+                    .chain(cands_omit.iter())
+                    .any(|c| c != &best && c != &lower && wf.zipf(c) >= del_swap_floor)
+                    || (0..clen).any(|j| {
+                        let d = splice_delete(&chars, j);
+                        d != best && d != lower && wf.zipf(&d) >= del_swap_floor
+                    });
+                let adj_sub_floor = (bz - 1.5).max(4.5);
+                let alpha = alphabet_chars(Layout::Us);
+                let has_adj_sub_rival = (0..clen).any(|j| {
+                    alpha.chars().any(|ch| {
+                        ch != chars[j]
+                            && keys_adjacent(chars[j], ch, Layout::Us)
+                            && {
+                                let sub = splice_sub(&chars, j, ch);
+                                sub != best && wf.zipf(&sub) >= adj_sub_floor
+                            }
+                    })
+                });
+                if !has_struct_rival && !has_adj_sub_rival {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &best,
+                        "insert",
+                        format!("typo:insert(ins4, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
+                    );
+                }
+            }
         }
     }
 
@@ -2617,10 +2743,38 @@ fn suggest_minor_typo_inner(
             && pred.align.dl_ops == 1
             && (pred.align.ins_adj + pred.align.ins_dbl_adj) == 1
             && pred.align.cost <= 0.60
-            && pred.prob >= 0.92
-            && delta_lm >= 0.25
-            && pred.target_zipf >= 4.0
+            && ((pred.prob >= 0.92 && delta_lm >= 0.25 && pred.target_zipf >= 4.0)
+                || (pred.align.ins_dbl_adj == 1
+                    && pred.align.cost <= 0.40
+                    && pred.prob >= 0.84
+                    && delta_lm >= 0.35
+                    && pred.target_zipf >= 4.2))
             && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_he_oov_swap = layout == Layout::Il
+            && cur_z == 0.0
+            && clen >= 7
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 1
+            && (pred.align.swap_xhand + pred.align.swap_shand) == 1
+            && pred.align.cost <= 0.45
+            && pred.prob >= 0.88
+            && delta_lm >= 0.15
+            && pred.target_zipf >= 3.4
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_oov_long_edit2 = cur_z == 0.0
+            && !is_title
+            && clen >= 8
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 2
+            && pred.align.cost <= 1.15
+            && pred.prob >= 0.82
+            && delta_lm >= 1.00
+            && pred.target_zipf >= 4.0
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.45);
         let strong_oov_swap_or_double = cur_z == 0.0
             && first_match
             && pred.align.cost <= 0.90
@@ -2675,6 +2829,8 @@ fn suggest_minor_typo_inner(
                 || strong_oov_1edit
                 || strong_oov_long_1edit
                 || strong_he_oov_adj_ins
+                || strong_he_oov_swap
+                || strong_oov_long_edit2
                 || strong_oov_swap_or_double
                 || strong_oov_rot3
                 || strong_low_zipf_1edit)
@@ -2748,12 +2904,12 @@ fn suggest_minor_typo_inner(
         }
     }
 
-    // Contextual rescue for rare web-noise words (0 < cur_z <= 2.0) that fell through OOV rules
-    // (e.g. `and weer` -> `were`, `i anm` -> `am`, `confirm you relased` -> `released`)
+    // Contextual rescue for rare / web-noise words (0 < cur_z < 3.05) that fell through OOV rules
+    // (e.g. `and weer` -> `were`, `i anm` -> `am`, `confirm you relased` -> `released`, `users gert` -> `get`)
     if layout == Layout::Us
         && !prev_words.is_empty()
         && cur_z > 0.0
-        && cur_z <= 2.0
+        && cur_z < 3.05
         && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false)
     {
         if let Some(ctx_dec) = try_context_real_word_fix(

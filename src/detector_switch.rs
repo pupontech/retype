@@ -127,7 +127,7 @@ fn is_non_prose_char(c: char) -> bool {
 
 #[inline]
 fn is_leading_sigil(c: char) -> bool {
-    matches!(c, '@' | '#' | ':')
+    matches!(c, '@' | '#' | ':' | '(' | ')')
 }
 
 #[inline]
@@ -1085,17 +1085,28 @@ impl LanguageDetector {
             }
 
             // Never switch layout when `from_text` is a close 1-edit typo of a very common word
-            // in `current_layout` (e.g. 'btho' -> 'both', 'hteh' -> 'the') and target isn't much stronger.
-            if current_layout == Layout::Us && layout == Layout::Il && cand.zipf < 4.8 && tgt_core_len >= 4 {
-                let cur_low = cur_core.to_lowercase();
-                let aligned = self.typo_engine(current_layout).retrieve_and_align(&cur_low, 4);
-                if let Some((_, best_z, best_al)) = aligned.first() {
-                    if best_al.dl_ops == 1
-                        && best_al.cost <= 0.85
-                        && *best_z >= 4.5
-                        && *best_z >= cand.zipf + 0.8
-                    {
-                        continue;
+            // in `current_layout` (e.g. 'btho' -> 'both', 'hteh' -> 'the', or in English context
+            // 'fpr' -> 'for', 'rhe' -> 'the', 'yuo' -> 'you') and target isn't much stronger.
+            if current_layout == Layout::Us && layout == Layout::Il {
+                let check_4plus = cand.zipf < 4.8 && tgt_core_len >= 4;
+                let check_3ctx = context_words >= 1 && cand.zipf < 5.2 && tgt_core_len == 3;
+                if check_4plus || check_3ctx {
+                    let cur_low = cur_core.to_lowercase();
+                    let aligned = self.typo_engine(current_layout).retrieve_and_align(&cur_low, 4);
+                    if let Some((_, best_z, best_al)) = aligned.first() {
+                        let is_4plus_typo = check_4plus
+                            && best_al.dl_ops == 1
+                            && best_al.cost <= 0.85
+                            && *best_z >= 4.5
+                            && *best_z >= cand.zipf + 0.8;
+                        let is_3ctx_typo = check_3ctx
+                            && best_al.dl_ops == 1
+                            && best_al.cost <= 0.58
+                            && *best_z >= 6.0
+                            && *best_z >= cand.zipf + 1.2;
+                        if is_4plus_typo || is_3ctx_typo {
+                            continue;
+                        }
                     }
                 }
             }
@@ -1147,14 +1158,15 @@ impl LanguageDetector {
             }
 
             // Protect short (<=4 char) US tokens whose Hebrew rendering is weakly/moderately attested
-            // (e.g. 'xpro' -> 'ספרם' z=3.13, 'hteh', 'btho').
-            if current_layout == Layout::Us
-                && layout == Layout::Il
-                && !peeled_prefix
-                && tgt_core_len <= 4
-                && cand.zipf < 4.5
-            {
-                required_margin = required_margin.max(4.2);
+            // (e.g. 'xpro' -> 'ספרם' z=3.13, 'hteh', 'btho') and 3-char attested US tokens mid-English
+            // sentence (e.g. 'cvo' z=1.9 -> 'בהם' z=5.7).
+            if current_layout == Layout::Us && layout == Layout::Il && !peeled_prefix {
+                if tgt_core_len <= 4 && cand.zipf < 4.5 {
+                    required_margin = required_margin.max(4.2);
+                }
+                if effective_ctx >= 1 && tgt_core_len == 3 && eff_cur.zipf >= 1.5 && cand.zipf < 6.0 {
+                    required_margin = required_margin.max(5.2);
+                }
             }
 
             // OOV target guard

@@ -580,3 +580,105 @@ fn fixes_hebrew_switch_guards_morph_swaps_and_rot3_over_spurious_split() {
         Some("supports")
     );
 }
+
+#[test]
+fn fixes_reports_334_to_388_with_zero_fp_guards() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let layouts = [Layout::Us, Layout::Il];
+
+    // #370 & #388: 3-char US typos/prefixes mid-English sentence must never flip to Hebrew
+    for (word, ctx) in [("fpr", 1), ("fpr", 3), ("cvo", 6)] {
+        let ks = string_to_keystrokes(word, Layout::Us).unwrap();
+        assert!(
+            det.detect_switch(&ks, Layout::Us, &layouts, ctx).is_none(),
+            "Must not switch {word:?} (ctx={ctx})"
+        );
+    }
+    // Genuine Hebrew 3-char words at sentence start still switch cleanly
+    for (keys_us, expected_he) in [("fcr", "כבר"), ("t,v", "אתה"), ("thl", "איך")] {
+        let ks = string_to_keystrokes(keys_us, Layout::Us).unwrap();
+        assert_eq!(
+            det.detect_switch(&ks, Layout::Us, &layouts, 0)
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(expected_he)
+        );
+    }
+
+    // #377: RTL leading `)` paren (`)knru,` -> `)למרות`) switches cleanly while `(hello` stays US
+    let ks_paren_he = string_to_keystrokes(")knru,", Layout::Us).unwrap();
+    assert_eq!(
+        det.detect_switch(&ks_paren_he, Layout::Us, &layouts, 0)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some(")למרות")
+    );
+    let ks_paren_en = string_to_keystrokes("(hello", Layout::Us).unwrap();
+    assert!(det.detect_switch(&ks_paren_en, Layout::Us, &layouts, 0).is_none());
+
+    // #363: function-call / index-open code tokens (`juxt(`, `foo[`, `bar{`) must never be altered
+    for code_tok in ["juxt(", "foo[", "bar{"] {
+        let ks = string_to_keystrokes(code_tok, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not alter code token {code_tok:?}"
+        );
+    }
+
+    // #334, #335, #336, #381, #341, #356, #369, #387: missed typos
+    for (lay, typed, expected) in [
+        (Layout::Il, "אינסטינטק", "אינסטינקט"),
+        (Layout::Il, "ירשרלאים", "ישראלים"),
+        (Layout::Il, "שוקראים", "שקוראים"),
+        (Layout::Il, "בטויפול", "בטיפול"),
+        (Layout::Us, "proviodedrs", "providers"),
+        (Layout::Us, "supprt", "support"),
+        (Layout::Us, "fopr", "for"),
+        (Layout::Us, "ytou", "you"),
+    ] {
+        let ks = string_to_keystrokes(typed, lay).unwrap();
+        assert_eq!(
+            det.suggest_minor_typo(&ks, lay, &[])
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(expected),
+            "Expected {typed:?} -> {expected:?}"
+        );
+    }
+
+    // #338: contextual `gert` -> `get`
+    let ks_gert = string_to_keystrokes("gert", Layout::Us).unwrap();
+    let ctx_gert: Vec<String> = ["how", "will", "other", "users"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        det.suggest_minor_typo(&ks_gert, Layout::Us, &ctx_gert)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("get")
+    );
+
+    // #367: missing-space split `weeasily` -> `we easily`
+    let ks_we = string_to_keystrokes("weeasily", Layout::Us).unwrap();
+    assert_eq!(
+        det.suggest_missing_space_typo(&ks_we, Layout::Us)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("we easily")
+    );
+
+    // Negative safety: real foreign/rare words remain untouched
+    for (lay, safe) in [
+        (Layout::Us, "pour"),
+        (Layout::Us, "sesion"),
+        (Layout::Us, "fptr"),
+        (Layout::Il, "אפוטרופסו"),
+    ] {
+        let ks = string_to_keystrokes(safe, lay).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, lay, &[]).is_none(),
+            "Must not alter {safe:?}"
+        );
+    }
+}

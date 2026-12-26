@@ -450,6 +450,10 @@ impl GnomeLayoutTracker {
         self.cached
     }
 
+    pub fn invalidate(&mut self) {
+        self.last_check = Instant::now() - Duration::from_secs(10);
+    }
+
     pub fn refresh(&mut self) -> Layout {
         self.last_check = Instant::now();
         if let Ok(out) = Command::new("ibus").arg("engine").output() {

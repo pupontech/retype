@@ -2828,7 +2828,18 @@ pub fn suggest_missing_space_typo(
                             + lm.mean_log_prob(b) * b.len() as f32)
                             / low_len as f32)
                             - w_lm;
-                        if (zb_comp >= 4.0 && dlm >= 0.40) || (zb >= 3.5 && dlm >= 0.45) {
+                        let min_dlm = if zb >= 4.5
+                            && !is_valid_morph_form(
+                                &low,
+                                Layout::Us,
+                                &det.typo_engine(Layout::Us).index.word_to_zipf,
+                                false,
+                            ) {
+                            0.38
+                        } else {
+                            0.45
+                        };
+                        if (zb_comp >= 4.0 && dlm >= 0.40) || (zb >= 3.5 && dlm >= min_dlm) {
                             zb = zb.max(zb_comp);
                             ok = true;
                         }

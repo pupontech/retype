@@ -46,6 +46,7 @@ struct KeyEvent {
 
 trait PlatformBackend {
     fn current_layout(&mut self) -> Layout;
+    fn invalidate_layout_cache(&mut self) {}
     fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool;
     fn forward_raw(&mut self, code: u16, value: i32);
     fn release_all_held(&mut self) -> Vec<u16>;
@@ -177,7 +178,11 @@ pub struct RetypeDaemon {
     enabled_layouts: Vec<Layout>,
     word_buf: Vec<KeyStroke>,
     buf_poisoned: bool,
+    /// Remaining backspaces needed to finish erasing `prev_word_entry` after backspacing across its
+    /// trailing space, so deleting a just-typed word+space returns cleanly to an unpoisoned boundary.
+    poison_undo_rem: Option<usize>,
     just_selected_all: bool,
+    ctrl_had_partial_word: bool,
     mid_switched: bool,
     idle_corrected: bool,
     last_key_at: Option<Instant>,
@@ -239,7 +244,9 @@ impl RetypeDaemon {
             enabled_layouts,
             word_buf: Vec::with_capacity(32),
             buf_poisoned: false,
+            poison_undo_rem: None,
             just_selected_all: false,
+            ctrl_had_partial_word: false,
             mid_switched: false,
             idle_corrected: false,
             last_key_at: None,
@@ -269,6 +276,7 @@ impl RetypeDaemon {
     fn clear_word(&mut self) {
         self.word_buf.clear();
         self.buf_poisoned = false;
+        self.poison_undo_rem = None;
         self.mid_switched = false;
         self.idle_corrected = false;
         self.last_key_at = None;
@@ -395,29 +403,35 @@ impl RetypeDaemon {
         });
     }
 
-    /// Collect up to 2 contiguous preceding short/ambiguous words typed in `from_layout`
-    /// that read as valid words in `to_layout` (e.g. `מם ן` -> `no i`, `fi` -> `כן`).
+    /// Collect up to 2 contiguous preceding words typed in `from_layout` that belong in
+    /// `to_layout` once the current word confirms a layout switch
+    /// (e.g. `to t,v` -> `אם אתה`, `גם 'ישא` -> `do what`, `טאםו בשמ` -> `you can`, `jtu,h fcr` -> `אחותי כבר`).
+    /// Returns `(original_keys, replacement_keys, trigger_key)` in chronological order.
     fn collect_back_correctable_prefix(
         &self,
         from_layout: Layout,
         to_layout: Layout,
-    ) -> Vec<(Vec<KeyStroke>, KeyStroke)> {
-        let mut chosen: Vec<(Vec<KeyStroke>, KeyStroke)> = Vec::new();
-        for (pkeys, ptrig, play) in self.prev_ambig_words.iter().rev() {
+        next_word: &str,
+    ) -> Vec<(Vec<KeyStroke>, Vec<KeyStroke>, KeyStroke)> {
+        let mut chosen: Vec<(Vec<KeyStroke>, Vec<KeyStroke>, KeyStroke)> = Vec::new();
+        let total_ctx = self.context_word_count(from_layout);
+        let mut following = next_word.to_string();
+        for (idx_from_end, (pkeys, ptrig, play)) in self.prev_ambig_words.iter().rev().enumerate() {
             if *play != from_layout {
                 break;
             }
-            let cur_txt = render_keystrokes(pkeys, from_layout).to_lowercase();
-            let tgt_txt = render_keystrokes(pkeys, to_layout).to_lowercase();
-            if cur_txt == tgt_txt || tgt_txt.is_empty() {
-                break;
-            }
-            let cur_z = self.detector.wf(from_layout).zipf(&cur_txt);
-            let tgt_z = self.detector.wf(to_layout).zipf(&tgt_txt);
-            // Back-correct if target is clearly a real word (e.g. 'no' z=6.6, 'i' z=7.3, 'כן' z=6.2)
-            // and stronger than the accidental word in `from_layout` (e.g. 'מם' z=3.2, 'ן' z=2.5).
-            if tgt_z >= 4.5 && tgt_z > cur_z + 0.5 {
-                chosen.push((pkeys.clone(), *ptrig));
+            let ctx_before = total_ctx.saturating_sub(idx_from_end + 1);
+            let allow_typo = idx_from_end == 0;
+            if let Some(fixed_keys) = self.detector.back_correct_keys(
+                pkeys,
+                from_layout,
+                to_layout,
+                allow_typo,
+                ctx_before,
+                Some(&following),
+            ) {
+                following = render_keystrokes(&fixed_keys, to_layout);
+                chosen.push((pkeys.clone(), fixed_keys, *ptrig));
             } else {
                 break;
             }
@@ -467,17 +481,27 @@ impl RetypeDaemon {
         let back_prefix = if self.buf_poisoned {
             Vec::new()
         } else {
-            self.collect_back_correctable_prefix(dec.from_layout, dec.to_layout)
+            self.collect_back_correctable_prefix(dec.from_layout, dec.to_layout, &dec.to_text)
         };
         let mut keys = Vec::new();
-        for (pk, pt) in &back_prefix {
-            keys.extend_from_slice(pk);
+        let mut backspaces = self.word_buf.len();
+        for (orig_pk, fixed_pk, pt) in &back_prefix {
+            backspaces += orig_pk.len() + 1;
+            keys.extend_from_slice(fixed_pk);
             keys.push(*pt);
         }
         keys.extend_from_slice(&self.word_buf);
-        let edit = Edit { backspaces: keys.len(), keys, trigger, switch_to: Some(dec.to_layout) };
+        let edit = Edit { backspaces, keys, trigger, switch_to: Some(dec.to_layout) };
         if !self.apply_edit(backend, &edit) {
             return false;
+        }
+        if !back_prefix.is_empty() {
+            for _ in 0..back_prefix.len() {
+                let _ = self.prev_words.pop_back();
+            }
+            for (_, fixed_pk, _) in &back_prefix {
+                self.push_prev_word(render_keystrokes(fixed_pk, dec.to_layout));
+            }
         }
         self.prev_ambig_words.clear();
         self.prev_word_entry = None;
@@ -585,10 +609,17 @@ impl RetypeDaemon {
         let idle_core_len = strip_outer_punct(&render_keystrokes(&self.word_buf, cur_layout), cur_layout)
             .chars()
             .count();
-        if idle_core_len >= 3
+        let ctx_words = self.context_word_count(cur_layout);
+        // Inside an active English sentence, pausing 350ms on a 3-letter prefix/typo (`cvo` for `covers`)
+        // should not flip the layout to Hebrew; require >= 4 chars just like mid-word switching.
+        let min_idle_switch_len = if cur_layout == Layout::Us && ctx_words >= 1 {
+            4
+        } else {
+            3
+        };
+        if idle_core_len >= min_idle_switch_len
             && !self.detector.is_common_prefix(&self.word_buf, cur_layout)
         {
-            let ctx_words = self.context_word_count(cur_layout);
             if let Some(dec) = self.detector.detect_switch(
                 &self.word_buf,
                 cur_layout,
@@ -777,11 +808,26 @@ impl RetypeDaemon {
         }
         if is_non_shift_modifier(code) {
             if val != 0 {
+                if crate::keycodes::is_ctrl_key(code) && self.held_mods.is_empty() {
+                    self.ctrl_had_partial_word = !self.word_buf.is_empty();
+                }
                 self.held_mods.insert(code);
             } else {
                 self.held_mods.remove(&code);
+                if matches!(
+                    code,
+                    crate::keycodes::KEY_LEFTMETA
+                        | crate::keycodes::KEY_RIGHTMETA
+                        | crate::keycodes::KEY_LEFTALT
+                        | crate::keycodes::KEY_RIGHTALT
+                ) {
+                    backend.invalidate_layout_cache();
+                }
             }
             self.held_non_shift_mod = !self.held_mods.is_empty();
+            if !self.held_non_shift_mod {
+                self.ctrl_had_partial_word = false;
+            }
             self.clear_word();
             backend.forward_raw(code, val);
             return;
@@ -813,11 +859,39 @@ impl RetypeDaemon {
         // Any non-shift modifier chord (Ctrl+Backspace, Ctrl+V, Ctrl+Z, Alt+Tab, etc.)
         // invalidates previous-word tracking so follow-up words never over-backspace
         // a deleted or out-of-position word (e.g. `solution fro <Ctrl+BS>that `).
+        // Pure Ctrl+Backspace only deletes the current/previous word, so preserve the earlier
+        // sentence context in `prev_words` (e.g. `were not really using en<Ctrl+BS>nmue`).
         if val == 1 && self.held_non_shift_mod {
+            let is_pure_ctrl_bs = !self.held_shift
+                && code == KEY_BACKSPACE
+                && !self.held_mods.is_empty()
+                && self.held_mods.iter().all(|&m| crate::keycodes::is_ctrl_key(m));
+            let may_change_layout = self.held_mods.iter().any(|&m| {
+                matches!(
+                    m,
+                    crate::keycodes::KEY_LEFTMETA
+                        | crate::keycodes::KEY_RIGHTMETA
+                        | crate::keycodes::KEY_LEFTALT
+                        | crate::keycodes::KEY_RIGHTALT
+                )
+            }) || (code == crate::keycodes::KEY_W
+                && self.held_mods.iter().any(|&m| crate::keycodes::is_ctrl_key(m)));
+            if may_change_layout {
+                backend.invalidate_layout_cache();
+            }
             self.clear_word();
             self.prev_word_entry = None;
             self.prev_ambig_words.clear();
-            self.prev_words.clear();
+            if is_pure_ctrl_bs {
+                if self.ctrl_had_partial_word {
+                    self.ctrl_had_partial_word = false;
+                } else {
+                    let _ = self.prev_words.pop_back();
+                }
+            } else {
+                self.ctrl_had_partial_word = false;
+                self.prev_words.clear();
+            }
         }
 
         // Keyboard shortcut auto-switch in Hebrew: chord/Alt shortcuts (e.g. Ctrl+x l, Alt+<letter>) -> switch to US.
@@ -897,10 +971,35 @@ impl RetypeDaemon {
                 if self.just_selected_all {
                     self.just_selected_all = false;
                     self.buf_poisoned = false;
+                    self.poison_undo_rem = None;
                     self.prev_words.clear();
                     self.prev_word_entry = None;
                     self.prev_ambig_words.clear();
+                } else if let Some(rem) = self.poison_undo_rem {
+                    if rem <= 1 {
+                        // Finished erasing the exact just-typed `prev_word + space`: back at a clean boundary.
+                        self.poison_undo_rem = None;
+                        self.buf_poisoned = false;
+                        self.prev_word_entry = None;
+                        self.prev_ambig_words.clear();
+                        let _ = self.prev_words.pop_back();
+                    } else {
+                        self.poison_undo_rem = Some(rem - 1);
+                        self.buf_poisoned = true;
+                    }
                 } else {
+                    if !self.buf_poisoned {
+                        if let (Some((ref pk, ptrig, _)), Some(sp_t)) =
+                            (&self.prev_word_entry, self.last_space_at)
+                        {
+                            if ptrig.code == KEY_SPACE
+                                && !pk.is_empty()
+                                && sp_t.elapsed() <= Duration::from_millis(2500)
+                            {
+                                self.poison_undo_rem = Some(pk.len());
+                            }
+                        }
+                    }
                     self.buf_poisoned = true;
                 }
             }
@@ -1071,8 +1170,8 @@ impl RetypeDaemon {
                         self.prev_word_entry = None;
                     }
 
-                    // Track short/ambiguous words (len <= 3) for potential prefix back-correction
-                    if code == KEY_SPACE && self.word_buf.len() <= 3 {
+                    // Track up to 2 recent words (len <= 20) for retroactive prefix back-correction
+                    if code == KEY_SPACE && !self.word_buf.is_empty() && self.word_buf.len() <= 20 {
                         if self.prev_ambig_words.len() >= 2 {
                             self.prev_ambig_words.pop_front();
                         }
@@ -1120,6 +1219,7 @@ impl RetypeDaemon {
 
         if is_printable_key(code) {
             self.just_selected_all = false;
+            self.poison_undo_rem = None;
             self.last_space_at = None;
             if !self.held_shift {
                 self.last_unshifted_sym = Some((code, Instant::now()));
@@ -1258,6 +1358,9 @@ impl RetypeDaemon {
         impl PlatformBackend for LinuxBackend {
             fn current_layout(&mut self) -> Layout {
                 self.layout_mgr.current()
+            }
+            fn invalidate_layout_cache(&mut self) {
+                self.layout_mgr.invalidate();
             }
             fn switch_layout(&mut self, target: Layout, timeout_ms: f64) -> bool {
                 self.layout_mgr
@@ -2197,5 +2300,86 @@ mod tests {
         type_text(&mut daemon, &mut backend, "hello ");
         assert_eq!(backend.layout, Layout::Us);
         assert!(backend.screen.ends_with("hello "), "got {:?}", backend.screen);
+    }
+
+    #[test]
+    fn back_corrects_ambiguous_and_typo_prefix_words_on_switch() {
+        // #347: `to t,v ` -> `אם אתה `
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "to t,v ");
+        assert_eq!(backend.layout, Layout::Il);
+        assert_eq!(backend.screen, "אם אתה ");
+
+        // #355: `jtu,h fcr ` -> `אחותי כבר `
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "jtu,h fcr ");
+        assert_eq!(backend.layout, Layout::Il);
+        assert_eq!(backend.screen, "אחותי כבר ");
+
+        // #385: `גם 'ישא` (mid-word switch on `what`) -> `do what`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Il);
+        type_text(&mut daemon, &mut backend, "do what");
+        assert_eq!(backend.layout, Layout::Us);
+        assert_eq!(backend.screen, "do what");
+
+        // #387: `טאםו בשמ ` (`ytou can`) -> `you can ` (even with length change 4->3)
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Il);
+        type_text(&mut daemon, &mut backend, "ytou can ");
+        assert_eq!(backend.layout, Layout::Us);
+        assert_eq!(backend.screen, "you can ");
+
+        // Bilingual code-switch safety: `אני עובד עם github ` keeps `עם` in Hebrew
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Il);
+        type_text(&mut daemon, &mut backend, "tbh gucs go github ");
+        assert_eq!(backend.layout, Layout::Us);
+        assert_eq!(backend.screen, "אני עובד עם github ");
+    }
+
+    #[test]
+    fn ctrl_backspace_preserves_context_and_guards_nmue_and_idle_cvo() {
+        // #342: `1. were not really using en<Ctrl+BS>nmue` keeps English context so `nmue` never switches to `מצוק`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "1. were not really using en");
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend);
+        daemon.handle_event(KeyEvent { code: KEY_LEFTCTRL, value: 0 }, &mut backend);
+        type_text(&mut daemon, &mut backend, "nmue");
+        assert_eq!(backend.layout, Layout::Us);
+        assert!(!backend.screen.contains("מצוק"), "got {:?}", backend.screen);
+
+        // #388: pausing 350ms on 3-letter `cvo` after English words must never idle-switch to Hebrew `בהם`
+        let mut cfg = Config::default();
+        cfg.pre_delete_settle_ms = 0.0;
+        cfg.key_delay_ms = 0.0;
+        cfg.idle_correction_ms = 1;
+        let mut daemon = RetypeDaemon::new(cfg).unwrap();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "improve knowledge cvo");
+        thread::sleep(Duration::from_millis(5));
+        daemon.try_idle_correction(&mut backend);
+        assert_eq!(backend.layout, Layout::Us);
+        assert!(!backend.screen.contains("בהם"), "got {:?}", backend.screen);
+    }
+
+    #[test]
+    fn exact_prev_word_backspace_recovers_for_waht_while_partial_stays_poisoned() {
+        // #361: `i don't understand 0 <BS><BS>waht ` erases exact `0 ` and fixes `waht` -> `what`
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "i don't understand 0 ");
+        for _ in 0..2 {
+            daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 1 }, &mut backend);
+            daemon.handle_event(KeyEvent { code: KEY_BACKSPACE, value: 0 }, &mut backend);
+        }
+        assert!(!daemon.buf_poisoned);
+        type_text(&mut daemon, &mut backend, "waht ");
+        assert!(backend.screen.ends_with("what "), "got {:?}", backend.screen);
     }
 }
