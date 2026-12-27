@@ -56,11 +56,9 @@ Grab the latest build from **[this fork's GitHub Releases](https://github.com/pu
 
 ### From source (requires Rust / Cargo)
 
-The dashboard version lives on the `gui-rust` branch, so clone that one.
-
 #### Linux (Ubuntu / GNOME Wayland)
 ```bash
-git clone -b gui-rust https://github.com/pupontech/retype.git
+git clone https://github.com/pupontech/retype.git
 cd retype
 ./install.sh
 ```
@@ -68,7 +66,7 @@ This builds the release binary (`cargo build --release`), links `~/.local/bin/re
 
 #### macOS
 ```bash
-git clone -b gui-rust https://github.com/pupontech/retype.git
+git clone https://github.com/pupontech/retype.git
 cd retype
 ./install.sh
 retype run
@@ -77,7 +75,7 @@ Grant Accessibility permission to your terminal in **System Settings → Privacy
 
 #### Windows
 ```powershell
-git clone -b gui-rust https://github.com/pupontech/retype.git
+git clone https://github.com/pupontech/retype.git
 cd retype
 cargo build --release
 .\target\release\retype.exe run

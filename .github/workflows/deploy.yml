@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   deploy:
+    # The site belongs to the original project.
+    if: github.repository == 'uriva/retype'
     runs-on: ubuntu-latest
     permissions:
       contents: read
