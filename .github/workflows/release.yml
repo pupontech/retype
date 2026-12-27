@@ -14,6 +14,10 @@ on:
         description: "Publish GitHub Release"
         type: boolean
         default: false
+      draft:
+        description: "Leave the release as a draft to review first"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -35,10 +39,19 @@ jobs:
           else
             VER=$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)
           fi
+          # Installed copies compare this number, so a tag that disagrees with the build
+          # would hide the update or offer it forever.
+          CARGO_VER=$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)
+          if [ "${VER%%-*}" != "$CARGO_VER" ]; then
+            echo "::error::Release version ${VER} does not match Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
 
   build-linux:
+    # This fork releases for Windows only.
+    if: github.repository == 'uriva/retype'
     needs: resolve-version
     runs-on: ubuntu-24.04
     steps:
@@ -58,6 +71,8 @@ jobs:
           path: dist/retype-*-linux-x86_64.tar.gz
 
   build-macos:
+    # This fork releases for Windows only.
+    if: github.repository == 'uriva/retype'
     needs: resolve-version
     strategy:
       fail-fast: false
@@ -101,6 +116,18 @@ jobs:
           Copy-Item target\release\retype.exe "Retype-$ver-windows-x64\"
           Copy-Item -Recurse models "Retype-$ver-windows-x64\"
           Compress-Archive -Path "Retype-$ver-windows-x64" -DestinationPath "dist\Retype-$ver-windows-x64.zip" -Force
+      - name: Try the packaged zip
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          Expand-Archive "dist\Retype-$ver-windows-x64.zip" "$env:RUNNER_TEMP\try"
+          Set-Location "$env:RUNNER_TEMP\try\Retype-$ver-windows-x64"
+          # Piping makes PowerShell wait for the exe, which is a windowed app.
+          $out = .\retype.exe test "teh wroks" | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '"the"' -or $out -notmatch '"works"') {
+            throw "The packaged retype.exe did not correct the sample text"
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: retype-windows-x64
@@ -108,12 +135,18 @@ jobs:
 
   publish-release:
     needs: [resolve-version, build-macos, build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    # The macOS and Linux jobs are skipped on this fork, which must not skip publishing.
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') &&
+      needs.build-windows.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true)
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.resolve-version.outputs.tag }}
       VERSION: ${{ needs.resolve-version.outputs.version }}
+      DRAFT: ${{ inputs.draft == true }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -121,12 +154,25 @@ jobs:
           merge-multiple: true
       - run: |
           cd release-artifacts
-          sha256sum * > SHA256SUMS.txt
+          sha256sum * | tee ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
       - run: |
-          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* --clobber
-          else
-            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* \
-              --title "Retype v${VERSION} (Rust)" \
-              --generate-notes
+          # No --clobber: never replace a zip that people may already have downloaded.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/*
+            exit
           fi
+          cat > notes.md <<EOF
+          ### Run on Windows
+
+          1. Quit Retype from the tray if it is running.
+          2. Extract the zip. Keep \`retype.exe\` and \`models/\` together.
+          3. Double-click \`retype.exe\` to start it in the background.
+          4. Click the tray icon, or run \`retype.exe ui\`, to open the dashboard.
+
+          EOF
+          if [ "$DRAFT" = true ]; then STATE=--draft; else STATE=--latest; fi
+          gh release create "$TAG" release-artifacts/* "$STATE" \
+            --target "$GITHUB_SHA" \
+            --title "Retype v${VERSION} (Windows x64 Rust)" \
+            --notes-file notes.md --generate-notes
