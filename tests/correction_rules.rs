@@ -145,3 +145,47 @@ fn elongated_switch_guards_block_false_positives_and_keep_real_words() {
         assert_eq!(dec.map(|d| d.to_text).as_deref(), Some(expected), "{input}");
     }
 }
+
+#[test]
+fn recent_report_typos_fix_cleanly_without_false_positives() {
+    let detector = detector();
+
+    // Positive fixes from local #389-#407 and remote v0.3.15 reports
+    for (layout, input, expected) in [
+        (Layout::Us, "taskkbar", "taskbar"),
+        (Layout::Il, "מחרתייים", "מחרתיים"),
+        (Layout::Us, "ahaven't", "haven't"),
+        (Layout::Us, "proceedue", "procedure"),
+        (Layout::Us, "ediatable", "editable"),
+        (Layout::Us, "interruptsion", "interruption"),
+    ] {
+        let keys = string_to_keystrokes(input, layout).unwrap();
+        let fix = detector.suggest_minor_typo(&keys, layout, &[]);
+        assert_eq!(fix.map(|d| d.to_text).as_deref(), Some(expected), "{input}");
+    }
+
+    // Symmetric trailing 1-char accidental-space merge (`unrelate d` -> `unrelated`)
+    let pk = string_to_keystrokes("unrelate", Layout::Us).unwrap();
+    let ck = string_to_keystrokes("d", Layout::Us).unwrap();
+    let merge = detector.suggest_space_shift_typo(&pk, &ck, Layout::Us, &[]);
+    assert_eq!(merge.map(|d| d.to_text).as_deref(), Some("unrelated"));
+
+    // Negative 0-FP guards: real foreign/code/ambiguous words stay untouched
+    for (layout, word) in [
+        (Layout::Us, "desarrollo"),
+        (Layout::Us, "developpement"),
+        (Layout::Us, "interruzione"),
+        (Layout::Us, "keybinding"),
+        (Layout::Us, "spreadsheet"),
+        (Layout::Us, "thses"),
+        (Layout::Us, "unifty"),
+        (Layout::Il, "הםגנה"),
+        (Layout::Il, "ההפגה"),
+    ] {
+        let keys = string_to_keystrokes(word, layout).unwrap();
+        assert!(
+            detector.suggest_minor_typo(&keys, layout, &[]).is_none(),
+            "must stay untouched: {word}"
+        );
+    }
+}

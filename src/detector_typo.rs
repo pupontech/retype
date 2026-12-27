@@ -519,10 +519,15 @@ fn fix_en_contraction(lower: &str, is_title: bool, wf: &WordFreqTable) -> Option
     if !(4..=12).contains(&n) {
         return None;
     }
-    // 1) Leading adjacent graze: e.g. `sdon't` -> `don't`
-    if key_distance(chars[0], chars[1], Layout::Us) <= 1.45 {
-        let tail: String = chars[1..].iter().collect();
-        if EN_CONTRACTIONS.contains(&tail.as_str()) {
+    // 1) Leading adjacent graze or cross-hand echo: e.g. `sdon't` -> `don't`, `ahaven't` -> `haven't`
+    let tail: String = chars[1..].iter().collect();
+    if EN_CONTRACTIONS.contains(&tail.as_str()) {
+        let lead_adj = key_distance(chars[0], chars[1], Layout::Us) <= 1.45;
+        let lead_echo = !tail.ends_with("'s")
+            && tail.chars().count() >= 5
+            && wf.zipf(lower) == 0.0
+            && tail.contains(chars[0]);
+        if lead_adj || lead_echo {
             return Some(tail);
         }
     }
@@ -1309,7 +1314,7 @@ fn suggest_minor_typo_inner(
     let triple_ok = has_triple && cur_z <= 1.6;
 
     let mut min_z_rs: f32 = if clen >= 8 && cur_z == 0.0 {
-        2.4
+        2.25
     } else if clen == 7 && cur_z == 0.0 {
         2.95
     } else if layout == Layout::Us && cur_z == 0.0 && clen == 4 {
@@ -1345,8 +1350,13 @@ fn suggest_minor_typo_inner(
         }
     }
     if layout == Layout::Il && !he_sofit_err {
-        min_z_rs = min_z_rs.max(3.7);
-        min_dlm_rs = min_dlm_rs.max(if cur_z == 0.0 { 0.38 } else { 0.50 });
+        if has_triple && cur_z == 0.0 {
+            min_z_rs = min_z_rs.max(3.2);
+            min_dlm_rs = min_dlm_rs.max(0.25);
+        } else {
+            min_z_rs = min_z_rs.max(3.7);
+            min_dlm_rs = min_dlm_rs.max(if cur_z == 0.0 { 0.38 } else { 0.50 });
+        }
     }
 
     let mut cands_rs: FxHashSet<String> = cands_rep.union(&cands_swap).cloned().collect();
@@ -1379,6 +1389,9 @@ fn suggest_minor_typo_inner(
             } else {
                 "swap"
             };
+            // Keep the 2.4 frequency floor for 8+ char swaps (protects e.g. `notarise` -> `notaries`),
+            // allowing 2.25 only for pure doubled-letter repeats (`taskkbar` -> `taskbar`).
+            let swap_low_z = kind == "swap" && cur_z == 0.0 && clen >= 8 && bz < 2.4;
             // Ambiguous 4-char US rollover abstention (`fomr` -> `form` vs `from`)
             let mut ambiguous_4 = false;
             if layout == Layout::Us && clen == 4 && cur_z == 0.0 && kind == "swap" {
@@ -1406,18 +1419,19 @@ fn suggest_minor_typo_inner(
             if ambiguous_4 {
                 return None;
             }
-            if !protected
-                || (bz >= 4.2
-                    && !det.ignore_words.contains(&best)
-                    && det.suggest_missing_space_typo(keys, layout).is_none()
-                    // Possible inflections need stronger evidence when a
-                    // different common word is also just one edit away.
-                    && (!is_morph
-                        || dlm >= 0.50
-                        || !has_dl1_rival(
-                            &chars, &lower, &best, 3.5, &cands_rep, &cands_swap, &cands_omit,
-                            layout, wf,
-                        )))
+            if !swap_low_z
+                && (!protected
+                    || (bz >= 4.2
+                        && !det.ignore_words.contains(&best)
+                        && det.suggest_missing_space_typo(keys, layout).is_none()
+                        // Possible inflections need stronger evidence when a
+                        // different common word is also just one edit away.
+                        && (!is_morph
+                            || dlm >= 0.50
+                            || !has_dl1_rival(
+                                &chars, &lower, &best, 3.5, &cands_rep, &cands_swap, &cands_omit,
+                                layout, wf,
+                            ))))
             {
                 return make_decision(
                     layout,
@@ -2222,6 +2236,8 @@ fn suggest_minor_typo_inner(
     if !cands_ins_long.is_empty() && !is_strong_compound && !is_morph {
         let (min_z_long, min_dlm_long, max_cur_lm_long) = if clen == 7 {
             (4.8, 0.55, Some(-2.40))
+        } else if clen >= 9 && !is_title && layout == Layout::Us {
+            (2.2, (1.50 / clen as f32).max(0.10), None)
         } else {
             (2.9, (1.50 / clen as f32).max(0.10), None)
         };
@@ -2242,18 +2258,32 @@ fn suggest_minor_typo_inner(
                 min_dlm_long,
                 None,
             ) {
-                let rival_ok = clen >= 8
-                    || !has_dl1_rival(
-                        &chars,
-                        &lower,
-                        &best,
-                        (bz - 1.3).max(2.5),
-                        &cands_rep,
-                        &cands_swap,
-                        &cands_omit,
-                        layout,
-                        wf,
-                    );
+                let low_z_extra_ok = bz >= 2.9
+                    || (dlm >= 0.30
+                        && !has_dl1_rival(
+                            &chars,
+                            &lower,
+                            &best,
+                            2.5,
+                            &cands_rep,
+                            &cands_swap,
+                            &cands_omit,
+                            layout,
+                            wf,
+                        ));
+                let rival_ok = low_z_extra_ok
+                    && (clen >= 8
+                        || !has_dl1_rival(
+                            &chars,
+                            &lower,
+                            &best,
+                            (bz - 1.3).max(2.5),
+                            &cands_rep,
+                            &cands_swap,
+                            &cands_omit,
+                            layout,
+                            wf,
+                        ));
                 if rival_ok {
                     return make_decision(
                         layout,
@@ -2770,11 +2800,16 @@ fn suggest_minor_typo_inner(
             && split_z < 3.0
             && first_match
             && pred.align.dl_ops == 2
-            && pred.align.cost <= 1.15
-            && pred.prob >= 0.82
-            && delta_lm >= 1.00
             && pred.target_zipf >= 4.0
-            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.45);
+            && ((pred.align.cost <= 1.15
+                && pred.prob >= 0.82
+                && delta_lm >= 1.00
+                && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.45))
+                || (clen >= 9
+                    && pred.align.cost <= 1.35
+                    && pred.prob >= 0.95
+                    && delta_lm >= 0.75
+                    && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.70)));
         let strong_oov_swap_or_double = cur_z == 0.0
             && first_match
             && pred.align.cost <= 0.90

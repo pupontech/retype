@@ -147,26 +147,69 @@ fn install_signal_handlers() {
     }
 }
 
-fn hotkey_pressed(id: &str, code: u16, last: &mut Option<Instant>) -> bool {
-    let key = match id {
-        "double_rshift" => KEY_RIGHTSHIFT,
-        "double_lshift" => KEY_LEFTSHIFT,
-        "double_rctrl" => KEY_RIGHTCTRL,
-        "double_lctrl" => KEY_LEFTCTRL,
-        "double_ralt" => KEY_RIGHTALT,
-        "scrolllock" => return code == crate::keycodes::KEY_SCROLLLOCK,
-        "pause" => return code == crate::keycodes::KEY_PAUSE,
-        _ => return false,
-    };
-    if code != key {
-        *last = None;
-        return false;
+/// Maximum idle gap before an unfinished `word_buf` is treated as stale (e.g. after switching apps/tabs).
+const STALE_WORD_GAP: Duration = Duration::from_secs(4);
+
+/// Tracks single-key hotkeys (on keydown) and double-tap modifier hotkeys (on standalone keyup).
+/// Firing double-taps only on unchorded releases prevents false toggles when hesitating on Shift
+/// before typing a shifted symbol (e.g. `RShift` -> `RShift+0` for `)`).
+#[derive(Default)]
+struct HotkeyTracker {
+    active_down: bool,
+    chorded: bool,
+    last_tap: Option<Instant>,
+}
+
+impl HotkeyTracker {
+    fn reset(&mut self) {
+        self.active_down = false;
+        self.chorded = false;
+        self.last_tap = None;
     }
-    if last.take().is_some_and(|t| t.elapsed() <= Duration::from_millis(380)) {
-        return true;
+
+    fn on_event(&mut self, id: &str, code: u16, val: i32) -> bool {
+        let key = match id {
+            "double_rshift" => KEY_RIGHTSHIFT,
+            "double_lshift" => KEY_LEFTSHIFT,
+            "double_rctrl" => KEY_RIGHTCTRL,
+            "double_lctrl" => KEY_LEFTCTRL,
+            "double_ralt" => KEY_RIGHTALT,
+            "scrolllock" => return val == 1 && code == crate::keycodes::KEY_SCROLLLOCK,
+            "pause" => return val == 1 && code == crate::keycodes::KEY_PAUSE,
+            _ => return false,
+        };
+        if code != key {
+            if val == 1 {
+                if self.active_down {
+                    self.chorded = true;
+                }
+                self.last_tap = None;
+            }
+            return false;
+        }
+        match val {
+            1 => {
+                self.active_down = true;
+                self.chorded = false;
+                false
+            }
+            0 => {
+                let was_clean_tap = self.active_down && !self.chorded;
+                self.active_down = false;
+                self.chorded = false;
+                if !was_clean_tap {
+                    self.last_tap = None;
+                    return false;
+                }
+                if self.last_tap.take().is_some_and(|t| t.elapsed() <= Duration::from_millis(380)) {
+                    return true;
+                }
+                self.last_tap = Some(Instant::now());
+                false
+            }
+            _ => false,
+        }
     }
-    *last = Some(Instant::now());
-    false
 }
 
 pub struct RetypeDaemon {
@@ -200,8 +243,8 @@ pub struct RetypeDaemon {
     last_typo_fix: Option<(String, String, Instant)>,
     typo_bs_count: u8,
     suppressed_typos: FxHashSet<(String, String)>,
-    last_toggle_tap: Option<Instant>,
-    last_report_tap: Option<Instant>,
+    toggle_hotkey: HotkeyTracker,
+    report_hotkey: HotkeyTracker,
     edit_report_armed_at: Option<Instant>,
     last_auto_report_at: Option<Instant>,
     pending_tray_shake: bool,
@@ -261,8 +304,8 @@ impl RetypeDaemon {
             last_typo_fix: None,
             typo_bs_count: 0,
             suppressed_typos: FxHashSet::default(),
-            last_toggle_tap: None,
-            last_report_tap: None,
+            toggle_hotkey: HotkeyTracker::default(),
+            report_hotkey: HotkeyTracker::default(),
             edit_report_armed_at: None,
             last_auto_report_at: None,
             pending_tray_shake: false,
@@ -568,6 +611,29 @@ impl RetypeDaemon {
         true
     }
 
+    fn find_space_pair_fix(
+        &self,
+        prev_keys: &[KeyStroke],
+        cur_layout: Layout,
+        prev_ctx: &[String],
+    ) -> Option<TypoDecision> {
+        self.detector
+            .suggest_space_shift_typo(prev_keys, &self.word_buf, cur_layout, prev_ctx)
+            .or_else(|| {
+                let prev_txt = render_keystrokes(prev_keys, cur_layout);
+                let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
+                self.detector
+                    .suggest_space_merge(&prev_txt, &cur_txt, cur_layout)
+                    .map(|m| TypoDecision {
+                        layout: cur_layout,
+                        from_text: format!("{prev_txt} {cur_txt}"),
+                        to_text: m,
+                        kind: "space".to_string(),
+                        reason: "typo:space(merge)".to_string(),
+                    })
+            })
+    }
+
     /// Drop the current word and the ones before it, once they can't be used to locate text
     /// before the cursor any more.
     fn forget_recent_words(&mut self) {
@@ -648,6 +714,36 @@ impl RetypeDaemon {
             return;
         }
         let prev_vec: Vec<String> = self.prev_words.iter().cloned().collect();
+        if let Some((prev_keys, prev_trig, prev_lay)) = self.prev_word_entry.clone() {
+            if prev_lay == cur_layout
+                && prev_trig.code == KEY_SPACE
+                && !self.detector.is_common_prefix(&self.word_buf, cur_layout)
+            {
+                let prev_ctx = &prev_vec[..prev_vec.len().saturating_sub(1)];
+                if let Some(td) = self.find_space_pair_fix(&prev_keys, cur_layout, prev_ctx) {
+                    if let Some(new_keys) = self.typo_keys(&td) {
+                        let del_len = prev_keys.len() + 1 + self.word_buf.len();
+                        if !self.fix_typo(backend, &td, del_len, new_keys.clone(), None, "Idle space-shift fix", "idle_typo_fix") {
+                            return;
+                        }
+                        let _ = self.prev_words.pop_back();
+                        if let Some((fixed_prev, fixed_cur)) = td.to_text.split_once(' ') {
+                            self.prev_word_entry = string_to_keystrokes(fixed_prev, cur_layout)
+                                .map(|pk| (pk, prev_trig, cur_layout));
+                            if let Some(ck) = string_to_keystrokes(fixed_cur, cur_layout) {
+                                self.word_buf = ck;
+                            }
+                            self.push_prev_word(fixed_prev.to_string());
+                        } else {
+                            self.prev_word_entry = None;
+                            self.word_buf = new_keys;
+                        }
+                        self.prev_ambig_words.clear();
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(td) = self.detector.suggest_minor_typo(&self.word_buf, cur_layout, &prev_vec) {
             if let Some(new_keys) = self.typo_keys(&td) {
                 let old_len = self.word_buf.len();
@@ -778,17 +874,15 @@ impl RetypeDaemon {
             "",
         );
 
-        if val == 1 {
-            if self.enabled
-                && hotkey_pressed(&self.config.report_hotkey, code, &mut self.last_report_tap)
-            {
-                let label = crate::tray::toggle_hotkey_label(&self.config.report_hotkey).to_owned();
-                self.capture_issue_report(&label, "", Some(code), backend);
-            }
-            if hotkey_pressed(&self.config.toggle_hotkey, code, &mut self.last_toggle_tap) {
-                self.apply_command("toggle");
-                backend.notify("retype", if self.enabled { "Active" } else { "Paused" });
-            }
+        if self.report_hotkey.on_event(&self.config.report_hotkey, code, val) {
+            let label = crate::tray::toggle_hotkey_label(&self.config.report_hotkey).to_owned();
+            self.capture_issue_report(&label, "", Some(code), backend);
+        }
+        if self.toggle_hotkey.on_event(&self.config.toggle_hotkey, code, val) {
+            self.apply_command("toggle");
+            let state_label = if self.enabled { "Active" } else { "Paused" };
+            eprintln!("[INFO] Toggle hotkey -> {state_label}");
+            backend.notify("retype", state_label);
         }
 
         if is_shift_key(code) {
@@ -1108,23 +1202,7 @@ impl RetypeDaemon {
                             } else {
                                 &[]
                             };
-                            let space_fix = self
-                                .detector
-                                .suggest_space_shift_typo(&prev_keys, &self.word_buf, cur_layout, prev_ctx)
-                                .or_else(|| {
-                                    let prev_txt = render_keystrokes(&prev_keys, cur_layout);
-                                    let cur_txt = render_keystrokes(&self.word_buf, cur_layout);
-                                    self.detector
-                                        .suggest_space_merge(&prev_txt, &cur_txt, cur_layout)
-                                        .map(|m| TypoDecision {
-                                            layout: cur_layout,
-                                            from_text: format!("{prev_txt} {cur_txt}"),
-                                            to_text: m,
-                                            kind: "space".to_string(),
-                                            reason: "typo:space(merge)".to_string(),
-                                        })
-                                });
-                            if let Some(td) = space_fix {
+                            if let Some(td) = self.find_space_pair_fix(&prev_keys, cur_layout, prev_ctx) {
                                 if let Some(new_keys) = self.typo_keys(&td) {
                                     let del_len = prev_keys.len() + 1 + self.word_buf.len();
                                     if self.fix_typo(backend, &td, del_len, new_keys, edit_trigger, "Space-shift fix", "typo_fix") {
@@ -1259,6 +1337,11 @@ impl RetypeDaemon {
         }
 
         if is_printable_key(code) {
+            if !self.word_buf.is_empty()
+                && self.last_key_at.is_some_and(|t| t.elapsed() >= STALE_WORD_GAP)
+            {
+                self.forget_recent_words();
+            }
             self.just_selected_all = false;
             self.poison_undo_rem = None;
             self.last_space_at = None;
@@ -1353,8 +1436,8 @@ impl RetypeDaemon {
                     self.prev_ambig_words.clear();
                     self.prev_word_entry = None;
                 }
-                self.last_toggle_tap = None;
-                self.last_report_tap = None;
+                self.toggle_hotkey.reset();
+                self.report_hotkey.reset();
                 #[cfg(not(test))]
                 if let Err(err) = self.config.save() {
                     eprintln!("[WARN] Could not save config: {err}");
@@ -2305,16 +2388,30 @@ mod tests {
     }
 
     #[test]
-    fn double_tap_requires_consecutive_presses_and_consumes_the_pair() {
-        let mut last = None;
-        let mut tap = |code| hotkey_pressed("double_rshift", code, &mut last);
-        assert!(!tap(KEY_RIGHTSHIFT));
-        assert!(!tap(KEY_SPACE));
-        assert!(!tap(KEY_RIGHTSHIFT));
-        assert!(tap(KEY_RIGHTSHIFT));
-        assert!(!tap(KEY_RIGHTSHIFT));
-        assert!(hotkey_pressed("pause", crate::keycodes::KEY_PAUSE, &mut last));
-        assert!(!hotkey_pressed("none", crate::keycodes::KEY_PAUSE, &mut last));
+    fn double_tap_requires_consecutive_standalone_releases_and_ignores_chords() {
+        let mut tracker = HotkeyTracker::default();
+        let press_release = |tracker: &mut HotkeyTracker, code| {
+            assert!(!tracker.on_event("double_rshift", code, 1));
+            tracker.on_event("double_rshift", code, 0)
+        };
+        assert!(!press_release(&mut tracker, KEY_RIGHTSHIFT));
+        assert!(!press_release(&mut tracker, KEY_SPACE));
+        assert!(!press_release(&mut tracker, KEY_RIGHTSHIFT));
+        assert!(press_release(&mut tracker, KEY_RIGHTSHIFT));
+        assert!(!press_release(&mut tracker, KEY_RIGHTSHIFT));
+
+        // Report #404: hesitating on RightShift, then pressing RightShift+0 to type `)` must NOT toggle.
+        let mut chord_tracker = HotkeyTracker::default();
+        assert!(!chord_tracker.on_event("double_rshift", KEY_RIGHTSHIFT, 1));
+        assert!(!chord_tracker.on_event("double_rshift", crate::keycodes::KEY_S, 0)); // prior rollover keyup
+        assert!(!chord_tracker.on_event("double_rshift", KEY_RIGHTSHIFT, 0));
+        assert!(!chord_tracker.on_event("double_rshift", KEY_RIGHTSHIFT, 1));
+        assert!(!chord_tracker.on_event("double_rshift", crate::keycodes::KEY_0, 1));
+        assert!(!chord_tracker.on_event("double_rshift", KEY_RIGHTSHIFT, 0));
+        assert!(!chord_tracker.on_event("double_rshift", crate::keycodes::KEY_0, 0));
+
+        assert!(tracker.on_event("pause", crate::keycodes::KEY_PAUSE, 1));
+        assert!(!tracker.on_event("none", crate::keycodes::KEY_PAUSE, 1));
     }
 
     #[test]
@@ -2518,5 +2615,43 @@ mod tests {
             .map(|d| d["kind"].as_str().unwrap_or(""))
             .collect();
         assert_eq!(kinds_after, vec!["idle_switch", "keep"]);
+    }
+
+    #[test]
+    fn stale_word_buf_clears_after_long_idle_gap() {
+        // Report #407: stray `e` followed by an 8s pause then `xccv` must start fresh and switch `xccv` -> `סבבה`.
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "e");
+        daemon.last_key_at = Some(Instant::now() - Duration::from_secs(5));
+        type_text(&mut daemon, &mut backend, "xccv");
+        assert_eq!(backend.layout, Layout::Il);
+        assert!(backend.screen.ends_with("סבבה"), "got {:?}", backend.screen);
+
+        // Report #397: stray `e` presses separated by long pauses before `hi ` must stay English `hi `.
+        let mut daemon = make_test_daemon();
+        let mut backend = MockBackend::new(Layout::Us);
+        for _ in 0..4 {
+            type_text(&mut daemon, &mut backend, "e");
+            daemon.last_key_at = Some(Instant::now() - Duration::from_secs(5));
+        }
+        type_text(&mut daemon, &mut backend, "hi ");
+        assert_eq!(backend.layout, Layout::Us);
+        assert!(backend.screen.ends_with("hi "), "got {:?}", backend.screen);
+    }
+
+    #[test]
+    fn idle_correction_applies_space_shift_and_merge() {
+        // Report #393: pausing at end of line after `syria ngovernment` fixes via idle space-shift.
+        let mut cfg = Config::default();
+        cfg.pre_delete_settle_ms = 0.0;
+        cfg.key_delay_ms = 0.0;
+        cfg.idle_correction_ms = 1;
+        let mut daemon = RetypeDaemon::new(cfg).unwrap();
+        let mut backend = MockBackend::new(Layout::Us);
+        type_text(&mut daemon, &mut backend, "syria ngovernment");
+        daemon.last_key_at = Some(Instant::now() - Duration::from_secs(1));
+        daemon.try_idle_correction(&mut backend);
+        assert_eq!(backend.screen, "syrian government");
     }
 }

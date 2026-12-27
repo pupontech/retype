@@ -3421,9 +3421,8 @@ pub fn suggest_space_shift_typo(
                 && z_frag_sp < 3.5
                 && zm_sp >= 5.5
                 && lm.mean_log_prob(&merged_sp) >= -2.10)
-            || (l1_len == 1
+            || (((l1_len == 1 && l2_len >= 4) || (l2_len == 1 && l1_len >= 4))
                 && not_excluded_single
-                && l2_len >= 4
                 && z_frag_sp == 0.0
                 && zm_sp >= 3.8
                 && lm.mean_log_prob(&merged_sp) >= -2.35);
