@@ -2,7 +2,7 @@
 
 100% local desktop autocorrect and automatic keyboard language switching.
 
-**Live demo & docs:** [retype.uriv.me](https://retype.uriv.me) · **Privacy & trust:** [SECURITY.md](SECURITY.md)
+**Original project:** [uriva/retype](https://github.com/uriva/retype) ([live demo](https://retype.uriv.me)) · **Privacy & trust:** [SECURITY.md](SECURITY.md)
 
 **Works alone or with Cotabby.** Retype needs nothing else. If you also run [Cotabby for Windows](https://github.com/pupontech/cotabby-windows) for writing suggestions, the two don't overlap: Cotabby 0.9.1 or later stops its own typo fixes & layout switching while Retype is running, so each word is fixed once, by Retype.
 
@@ -47,29 +47,20 @@ See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-f
 
 ## Install
 
-### Linux (one-line install, no build tools required)
+### Download a prebuilt release (Windows)
 
-```bash
-curl -fsSL https://retype.uriv.me/install.sh | sh
-```
+Grab the latest build from **[this fork's GitHub Releases](https://github.com/pupontech/retype/releases/latest)**. Releases here are Windows-only; on Linux and macOS, build from source.
 
-Downloads the latest prebuilt `x86_64` binary and models to `~/.local/share/retype`, symlinks `~/.local/bin/retype`, adds the `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables + starts `retype.service`.
-
-### Download a prebuilt release (macOS & Windows)
-
-Grab the latest native binary from **[GitHub Releases](https://github.com/uriva/retype/releases)**:
-
-- **macOS (Apple Silicon & Intel):** Download `Retype-<version>-macos-arm64.tar.gz` (Apple Silicon) or `Retype-<version>-macos-x64.tar.gz` (Intel), extract it, and run `./retype run`.
-  - **First-time opening (unsigned early release):** If macOS blocks the binary, open **System Settings → Privacy & Security** and click **Allow Anyway** (or run `xattr -cr ./retype`), then enable **Accessibility** permission when prompted. If you use Hebrew layout switching, make sure your Hebrew input source is standard **Hebrew** or **Hebrew - PC** (not Hebrew - QWERTY).
-- **Windows (64-bit):** Download `Retype-<version>-windows-x64.zip`, extract it, and run `retype.exe run` (no administrator password required).
+- **Windows (64-bit):** Download `Retype-<version>-gui-windows-x64.zip`, extract it, and double-click `retype.exe` (no administrator password required). Keep `retype.exe` and `models/` together.
   - **First-time opening (unsigned early release):** If Windows SmartScreen says **"Windows protected your PC"**, click **More info** → **Run anyway**.
-- **Linux (x86_64 manual archive):** Also available as `retype-<version>-linux-x86_64.tar.gz` on GitHub Releases if you prefer manual extraction.
 
 ### From source (requires Rust / Cargo)
 
+The dashboard version lives on the `gui-rust` branch, so clone that one.
+
 #### Linux (Ubuntu / GNOME Wayland)
 ```bash
-git clone https://github.com/uriva/retype.git
+git clone -b gui-rust https://github.com/pupontech/retype.git
 cd retype
 ./install.sh
 ```
@@ -77,7 +68,7 @@ This builds the release binary (`cargo build --release`), links `~/.local/bin/re
 
 #### macOS
 ```bash
-git clone https://github.com/uriva/retype.git
+git clone -b gui-rust https://github.com/pupontech/retype.git
 cd retype
 ./install.sh
 retype run
@@ -86,7 +77,7 @@ Grant Accessibility permission to your terminal in **System Settings → Privacy
 
 #### Windows
 ```powershell
-git clone https://github.com/uriva/retype.git
+git clone -b gui-rust https://github.com/pupontech/retype.git
 cd retype
 cargo build --release
 .\target\release\retype.exe run
@@ -107,9 +98,9 @@ The dashboard shows the current keyboard layout, status, session count and lifet
 
 ### Linux
 ```bash
-curl -fsSL https://retype.uriv.me/install.sh | sh
+retype update
 ```
-Re-running the installer upgrades the prebuilt binary and models in place and restarts `retype.service`. If you installed from source, run `retype update` instead (pulls via `git pull --ff-only`, rebuilds, and restarts `retype.service`).
+Pulls the latest commits (`git pull --ff-only`), rebuilds, and restarts `retype.service`.
 
 ### macOS
 ```bash
@@ -118,6 +109,9 @@ retype update
 Pulls the latest commits and rebuilds. If `retype run` is currently running, restart it (`Ctrl+C` or menu bar → **Quit**, then `retype run`) to apply the update.
 
 ### Windows
+If you downloaded the zip, quit Retype from the tray and replace the folder with the one from the [latest release](https://github.com/pupontech/retype/releases/latest).
+
+If you built from source:
 ```powershell
 cd retype
 .\target\release\retype.exe update
@@ -157,10 +151,11 @@ Offline training and export scripts live in `scripts/`. To add another keyboard 
 
 ### Linux
 ```bash
-curl -fsSL https://retype.uriv.me/install.sh | sh -s -- --uninstall          # stops service, removes binary, models, systemd unit, and udev rule
-curl -fsSL https://retype.uriv.me/install.sh | sh -s -- --uninstall --purge  # also removes ~/.config/retype
+cd retype
+./uninstall.sh          # stops service, removes systemd unit, CLI symlink, and udev rule
+./uninstall.sh --purge  # also removes ~/.config/retype
 ```
-If you installed from a cloned repo, you can also run `./uninstall.sh` (or `./uninstall.sh --purge`) inside the repo and delete the cloned folder.
+Then delete the cloned `retype` folder.
 
 ### macOS
 ```bash
@@ -174,7 +169,7 @@ Stop `retype.exe run` (`Ctrl+C`) and delete the extracted/cloned `retype` folder
 
 ## Landing Page
 
-The minimal landing page at [retype.uriv.me](https://retype.uriv.me) lives in `site/` and deploys to Cloudflare Workers via `wrangler.jsonc`:
+The original project's landing page at [retype.uriv.me](https://retype.uriv.me) lives in `site/` and deploys to Cloudflare Workers via `wrangler.jsonc`:
 
 ```bash
 npx wrangler deploy
