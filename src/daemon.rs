@@ -1428,6 +1428,28 @@ impl RetypeDaemon {
         }
 
         let vkbd = VirtualKeyboard::new(self.config.key_delay_ms)?;
+        let listener = bind_ipc_listener()?;
+        let layout_mgr = GnomeLayoutTracker::new();
+        let mut backend = LinuxBackend {
+            vkbd,
+            layout_mgr,
+            kb_names: Vec::new(),
+            switch_settle_ms: self.config.switch_settle_ms,
+        };
+        self.start_update_checker();
+
+        let mut desktop = Desktop::new(self, backend.current_layout());
+
+        // Refuse to grab keyboards if another remapper (e.g. kanata/xremap/keyd) already
+        // exclusively grabbed our own virtual keyboard — otherwise keys loop and typing dies.
+        if VirtualKeyboard::is_exclusively_grabbed() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "Another keyboard remapper grabbed 'retype-virtual-keyboard' (0fac:0104). \
+                 Exclude 'retype-virtual-keyboard' (or -0fac:0104) in your remapper config and restart retype.",
+            ));
+        }
+
         let mut monitor = InputMonitor::new();
         monitor.scan(true);
         if monitor.devices.is_empty() && !monitor.permission_errors.is_empty() {
@@ -1436,19 +1458,7 @@ impl RetypeDaemon {
                 format!("Input permission denied: {}", monitor.permission_errors.join("; ")),
             ));
         }
-
-        let listener = bind_ipc_listener()?;
-        let layout_mgr = GnomeLayoutTracker::new();
-        let kb_names: Vec<String> = monitor.devices.iter().map(|d| d.name.clone()).collect();
-        let mut backend = LinuxBackend {
-            vkbd,
-            layout_mgr,
-            kb_names,
-            switch_settle_ms: self.config.switch_settle_ms,
-        };
-        self.start_update_checker();
-
-        let mut desktop = Desktop::new(self, backend.current_layout());
+        backend.kb_names = monitor.devices.iter().map(|d| d.name.clone()).collect();
 
         eprintln!(
             "[INFO] retype (Rust v{VERSION}) started | layout={} | model={} | keyboards={:?}",

@@ -24,6 +24,11 @@ const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
 const VIRTUAL_KBD_NAME: &str = "retype-virtual-keyboard";
+// Vendor 0x0FAC is recognized by `keyd` as a virtual device (`dev->is_virtual`),
+// so `keyd` will not grab `retype-virtual-keyboard` and create a feedback deadlock.
+// Product 0x0104 stays distinct from keyd's own 0x0ADE/0x1ADE devices.
+const VIRTUAL_KBD_VENDOR: u16 = 0x0FAC;
+const VIRTUAL_KBD_PRODUCT: u16 = 0x0104;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -88,8 +93,8 @@ impl VirtualKeyboard {
             let mut setup = UinputSetup {
                 id: InputId {
                     bustype: 0x03, // BUS_USB
-                    vendor: 0x1234,
-                    product: 0x0104,
+                    vendor: VIRTUAL_KBD_VENDOR,
+                    product: VIRTUAL_KBD_PRODUCT,
                     version: 1,
                 },
                 name: [0u8; 80],
@@ -105,13 +110,50 @@ impl VirtualKeyboard {
                 return Err(io::Error::last_os_error());
             }
         }
-        // Brief settle for udev/libinput to register virtual keyboard
-        thread::sleep(Duration::from_millis(120));
+        // Brief settle for udev/libinput (and any remapper watcher) to register virtual keyboard
+        thread::sleep(Duration::from_millis(200));
         Ok(Self {
             file,
             key_delay: Duration::from_secs_f64((key_delay_ms / 1000.0).max(0.001)),
             held_keys: FxHashSet::default(),
         })
+    }
+
+    /// Return `true` if another daemon (e.g. a keyboard remapper) holds an exclusive
+    /// `EVIOCGRAB` on our own `retype-virtual-keyboard` event node, which would cause a
+    /// mutual-grab deadlock and swallow all typing if we also grab its virtual keyboard.
+    pub fn is_exclusively_grabbed() -> bool {
+        let Ok(entries) = fs::read_dir("/dev/input") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if !fname.to_string_lossy().starts_with("event") {
+                continue;
+            }
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(entry.path())
+            else {
+                continue;
+            };
+            let fd = file.as_raw_fd();
+            if read_device_name(fd) != VIRTUAL_KBD_NAME {
+                continue;
+            }
+            let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
+            if rc == 0 {
+                unsafe {
+                    let _ = libc::ioctl(fd, EVIOCGRAB as _, 0 as libc::c_int);
+                }
+                return false;
+            }
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
+                return true;
+            }
+        }
+        false
     }
 
     fn emit(&mut self, ev_type: u16, code: u16, value: i32) {
@@ -304,10 +346,18 @@ impl InputMonitor {
                         while any_key_held(fd) && Instant::now() < wait_deadline {
                             thread::sleep(Duration::from_millis(10));
                         }
-                        if !any_key_held(fd) {
-                            let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
-                            grabbed = rc == 0;
+                        if any_key_held(fd) {
+                            // Retry on the next rescan instead of forwarding from an ungrabbed device.
+                            self.last_dev_input_mtime = None;
+                            continue;
                         }
+                        let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
+                        if rc != 0 {
+                            // Another daemon (e.g. keyd/kanata) already holds an exclusive grab;
+                            // skip rather than attaching ungrabbed (which would double-type on ungrab).
+                            continue;
+                        }
+                        grabbed = true;
                     }
                     self.devices.push(KeyboardDevice {
                         path,
