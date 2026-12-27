@@ -29,7 +29,7 @@ fn print_help() {
          \x20 retype typos on|off        Enable or disable minor typo fixes\n\
          \x20 retype updates on|off      Enable or disable periodic update checks\n\
          \x20 retype reports             List saved local issue reports\n\
-         \x20 retype update              Pull latest from GitHub, rebuild, and restart\n\
+         \x20 retype update              Update retype to the latest version and restart\n\
          \x20 retype ignore <words...>   Never auto-switch or typo-fix given word(s)\n\
          \x20 retype start|stop|restart  Control systemd user service (Linux)\n\
          \x20 retype logs                Follow systemd user service logs (Linux)\n\

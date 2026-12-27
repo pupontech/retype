@@ -140,6 +140,19 @@ pub fn is_valid_morph_form(
                             continue;
                         }
                     }
+                    // `-t` + `-sion` (`interruptsion`) is not valid English morphology
+                    // when `stem + ion` (`interruption`) is already an attested word.
+                    if suf == "sion"
+                        && n >= 8
+                        && stem.ends_with('t')
+                        && stem.len() >= 4
+                        && word_to_zipf.get(word).copied().unwrap_or(0.0) == 0.0
+                    {
+                        let cand = format!("{stem}ion");
+                        if word_to_zipf.get(&cand).copied().unwrap_or(0.0) >= 3.0 {
+                            continue;
+                        }
+                    }
                     let stem_e = format!("{stem}e");
                     if word_to_zipf.get(stem).copied().unwrap_or(0.0) >= 2.6
                         || word_to_zipf.get(&stem_e).copied().unwrap_or(0.0) >= 2.8
