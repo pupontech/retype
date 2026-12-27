@@ -211,10 +211,18 @@ pub struct UsageState {
 impl UsageState {
     pub fn load(path: Option<&Path>) -> Self {
         let p = path.map(PathBuf::from).unwrap_or_else(usage_state_path);
-        fs::read_to_string(p)
+        let mut state: Self = fs::read_to_string(p)
             .ok()
             .and_then(|txt| serde_json::from_str(&txt).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // A result saved from upstream's releases says nothing about ours: forget it and check again.
+        if crate::update_check::is_upstream_download_url(&state.latest_download_url) {
+            state.last_update_check_ts = 0.0;
+            state.latest_known_version.clear();
+            state.latest_download_url.clear();
+            state.last_notified_version.clear();
+        }
+        state
     }
 
     pub fn save(&self, path: Option<&Path>) -> io::Result<()> {
@@ -266,6 +274,29 @@ pub fn add_ignore_word(word: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_upstream_update_is_forgotten_but_counters_stay() {
+        let path = env::temp_dir().join(format!("retype-state-{}.json", std::process::id()));
+        let mut saved = UsageState {
+            correction_count: 7,
+            last_update_check_ts: 123.0,
+            latest_known_version: "0.3.15".into(),
+            latest_download_url: "https://github.com/uriva/retype/releases/latest".into(),
+            last_notified_version: "0.3.15".into(),
+            ..Default::default()
+        };
+        saved.save(Some(&path)).unwrap();
+        let loaded = UsageState::load(Some(&path));
+        assert_eq!(loaded.correction_count, 7);
+        assert_eq!(loaded.last_update_check_ts, 0.0);
+        assert!(loaded.latest_known_version.is_empty() && loaded.last_notified_version.is_empty());
+
+        saved.latest_download_url = crate::update_check::DEFAULT_DOWNLOAD_URL.into();
+        saved.save(Some(&path)).unwrap();
+        assert_eq!(UsageState::load(Some(&path)).latest_known_version, "0.3.15");
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn layout_switching_toggles_without_touching_typo_fixes() {

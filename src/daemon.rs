@@ -384,7 +384,7 @@ impl RetypeDaemon {
                         st.latest_download_url = res.download_url.clone();
                         if res.update_available && st.last_notified_version != res.latest_version {
                             st.last_notified_version = res.latest_version.clone();
-                            let msg = format_update_toast(&res.latest_version, Some(VERSION), None, None);
+                            let msg = format_update_toast(&res.latest_version, Some(VERSION), None);
                             eprintln!("[INFO] {msg}");
                             #[cfg(target_os = "linux")]
                             crate::linux_io::send_desktop_notification("retype", &msg);

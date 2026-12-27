@@ -1,26 +1,29 @@
 //! Anonymous, read-only version update checker.
 //!
-//! Fetches a small static JSON manifest (`https://retype.uriv.me/version.json`)
-//! and compares the advertised version locally against `crate::config::VERSION`.
+//! Reads this fork's latest GitHub release and compares its version locally against
+//! `crate::config::VERSION`. A plain `{"version", "url", "notes"}` manifest also works
+//! (see `RETYPE_VERSION_URL`).
 //! No current version, OS, machine ID, or user data is sent in the request.
 
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::config::VERSION;
 
-pub const DEFAULT_VERSION_URL: &str = "https://retype.uriv.me/version.json";
-pub const DEFAULT_DOWNLOAD_URL: &str = "https://github.com/uriva/retype/releases/latest";
+pub const DEFAULT_VERSION_URL: &str = "https://api.github.com/repos/pupontech/retype/releases/latest";
+pub const DEFAULT_DOWNLOAD_URL: &str = "https://github.com/pupontech/retype/releases/latest";
 pub const VERSION_URL_ENV_VAR: &str = "RETYPE_VERSION_URL";
 pub const NO_UPDATE_CHECK_ENV_VAR: &str = "RETYPE_NO_UPDATE_CHECK";
 
 pub const UPDATE_CHECK_INTERVAL_S: f64 = 24.0 * 60.0 * 60.0;
 pub const UPDATE_CHECK_STARTUP_DELAY_S: f64 = 30.0;
 pub const UPDATE_CHECK_TIMEOUT_S: f64 = 5.0;
-pub const MAX_MANIFEST_BYTES: usize = 16_384;
+/// GitHub's release JSON carries the full release notes, so leave room for long ones.
+pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -164,6 +167,15 @@ pub fn is_allowed_url(url: &str, allow_localhost_http: bool) -> bool {
     false
 }
 
+/// Return `true` if a saved download URL came from upstream's update check, which this fork
+/// used before it checked its own releases.
+pub fn is_upstream_download_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    ["https://github.com/uriva/retype/", "https://retype.uriv.me"]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
 /// Resolve the update manifest URL from an explicit override, `RETYPE_VERSION_URL`, or default.
 pub fn resolve_version_url(url: Option<&str>) -> String {
     if let Some(u) = url {
@@ -181,7 +193,7 @@ pub fn resolve_version_url(url: Option<&str>) -> String {
     DEFAULT_VERSION_URL.to_string()
 }
 
-/// Fetch the static version manifest anonymously and compare locally.
+/// Fetch the latest release (or version manifest) anonymously and compare locally.
 pub fn fetch_latest_version(
     url: Option<&str>,
     timeout_s: f64,
@@ -237,32 +249,31 @@ pub fn fetch_latest_version(
         return UpdateCheckResult::err(cur, "Malformed update manifest");
     };
 
-    let latest_raw = obj
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+    // Manifest field first, then the GitHub release field that carries the same thing.
+    let field = |manifest: &str, github: &str| {
+        obj.get(manifest)
+            .or_else(|| obj.get(github))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+    };
+    // GitHub's own `url` is the API address, so a release must use its web page instead.
+    let is_github_release = obj.contains_key("tag_name");
+
+    let latest_raw = field("version", "tag_name");
     let latest = normalize_version(latest_raw);
     if latest.is_empty() {
         return UpdateCheckResult::err(cur, "Missing or invalid version in manifest");
     }
 
-    let raw_url = obj
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .trim();
+    let raw_url = field(if is_github_release { "html_url" } else { "url" }, "html_url");
     let download_url = if is_allowed_url(raw_url, false) {
         raw_url.to_string()
     } else {
         DEFAULT_DOWNLOAD_URL.to_string()
     };
 
-    let notes = obj
-        .get("notes")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let notes = field("notes", "body").to_string();
 
     let update_available = is_newer_version(&latest, Some(&cur));
     UpdateCheckResult {
@@ -276,14 +287,11 @@ pub fn fetch_latest_version(
     }
 }
 
-fn current_platform_str() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
-    }
+/// The git checkout this binary was built in, or `None` for a downloaded release.
+/// `retype update` can only pull and rebuild inside a checkout.
+pub fn source_checkout() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
+    exe.ancestors().find(|dir| dir.join(".git").exists()).map(PathBuf::from)
 }
 
 /// Build a concise desktop notification message for an available update.
@@ -291,7 +299,6 @@ pub fn format_update_toast(
     latest_version: &str,
     current_version: Option<&str>,
     frozen: Option<bool>,
-    platform_str: Option<&str>,
 ) -> String {
     let latest_norm = normalize_version(latest_version);
     let latest = if latest_norm.is_empty() {
@@ -306,19 +313,13 @@ pub fn format_update_toast(
     } else {
         &cur_norm
     };
-    let is_pkg = frozen.unwrap_or(false);
-    let plat = platform_str.unwrap_or_else(|| current_platform_str());
+    let is_pkg = frozen.unwrap_or_else(|| source_checkout().is_none());
     if is_pkg {
         format!(
-            "Retype v{latest} is available (you have v{cur}). Click the tray icon to download."
+            "Retype v{latest} is available (you have v{cur}). Choose 'Update available' in the tray menu to download it."
         )
     } else {
-        let cmd = if plat == "win32" {
-            "python -m retype update"
-        } else {
-            "retype update"
-        };
-        format!("Retype v{latest} is available (you have v{cur}). Run '{cmd}' to upgrade.")
+        format!("Retype v{latest} is available (you have v{cur}). Run 'retype update' to upgrade.")
     }
 }
 
@@ -327,7 +328,6 @@ pub fn format_update_cli_hint(
     latest_version: &str,
     current_version: Option<&str>,
     frozen: Option<bool>,
-    platform_str: Option<&str>,
     download_url: Option<&str>,
 ) -> String {
     let latest_norm = normalize_version(latest_version);
@@ -343,18 +343,12 @@ pub fn format_update_cli_hint(
     } else {
         &cur_norm
     };
-    let is_pkg = frozen.unwrap_or(false);
-    let plat = platform_str.unwrap_or_else(|| current_platform_str());
+    let is_pkg = frozen.unwrap_or_else(|| source_checkout().is_none());
     let url = download_url.unwrap_or(DEFAULT_DOWNLOAD_URL);
     if is_pkg {
         format!("v{cur} -> v{latest} (download: {url})")
     } else {
-        let cmd = if plat == "win32" {
-            "python -m retype update"
-        } else {
-            "retype update"
-        };
-        format!("v{cur} -> v{latest} (run '{cmd}')")
+        format!("v{cur} -> v{latest} (run 'retype update')")
     }
 }
 
@@ -442,19 +436,15 @@ mod tests {
     #[test]
     fn test_format_helpers() {
         assert_eq!(
-            format_update_toast("v0.3.0", Some("0.2.5"), Some(false), Some("linux")),
+            format_update_toast("v0.3.0", Some("0.2.5"), Some(false)),
             "Retype v0.3.0 is available (you have v0.2.5). Run 'retype update' to upgrade."
         );
         assert_eq!(
-            format_update_toast("0.3.0", Some("0.2.5"), Some(false), Some("win32")),
-            "Retype v0.3.0 is available (you have v0.2.5). Run 'python -m retype update' to upgrade."
+            format_update_toast("0.3.0", Some("0.2.5"), Some(true)),
+            "Retype v0.3.0 is available (you have v0.2.5). Choose 'Update available' in the tray menu to download it."
         );
         assert_eq!(
-            format_update_toast("0.3.0", Some("0.2.5"), Some(true), Some("darwin")),
-            "Retype v0.3.0 is available (you have v0.2.5). Click the tray icon to download."
-        );
-        assert_eq!(
-            format_update_cli_hint("0.3.0", Some("0.2.5"), Some(false), Some("linux"), None),
+            format_update_cli_hint("0.3.0", Some("0.2.5"), Some(false), None),
             "v0.2.5 -> v0.3.0 (run 'retype update')"
         );
         assert_eq!(
@@ -462,15 +452,14 @@ mod tests {
                 "0.3.0",
                 Some("0.2.5"),
                 Some(true),
-                Some("darwin"),
                 Some("https://example.com/dl")
             ),
             "v0.2.5 -> v0.3.0 (download: https://example.com/dl)"
         );
     }
 
-    #[test]
-    fn test_fetch_latest_version_local_http() {
+    /// Serve `body` once as JSON; returns the URL and a handle yielding the request text.
+    fn serve_json(body: &'static str) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -479,7 +468,6 @@ mod tests {
             let mut req_buf = [0u8; 1024];
             let n = stream.read(&mut req_buf).unwrap_or(0);
             let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
-            let body = r#"{"version":"0.9.0","url":"https://retype.uriv.me/dl","notes":"Bug fixes"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -489,7 +477,36 @@ mod tests {
             req_text
         });
 
-        let url = format!("http://{addr}/version.json");
+        (format!("http://{addr}/version.json"), handle)
+    }
+
+    #[test]
+    fn test_default_urls_point_at_this_fork() {
+        assert!(DEFAULT_VERSION_URL.contains("/pupontech/retype/"));
+        assert!(DEFAULT_DOWNLOAD_URL.contains("/pupontech/retype/"));
+        assert!(!is_upstream_download_url(DEFAULT_DOWNLOAD_URL));
+        assert!(is_upstream_download_url("https://github.com/uriva/retype/releases/latest"));
+    }
+
+    #[test]
+    fn test_fetch_github_release() {
+        let (url, handle) = serve_json(
+            r#"{"url":"https://api.github.com/repos/pupontech/retype/releases/1","html_url":"https://github.com/pupontech/retype/releases/tag/v0.4.0-gui","tag_name":"v0.4.0-gui","body":"New things"}"#,
+        );
+        let res = fetch_latest_version(Some(&url), 2.0, Some("0.3.10"));
+        handle.join().unwrap();
+
+        assert!(res.ok, "unexpected error: {}", res.error);
+        assert_eq!(res.latest_version, "0.4.0");
+        assert_eq!(res.download_url, "https://github.com/pupontech/retype/releases/tag/v0.4.0-gui");
+        assert_eq!(res.notes, "New things");
+        assert!(res.update_available);
+    }
+
+    #[test]
+    fn test_fetch_latest_version_local_http() {
+        let (url, handle) =
+            serve_json(r#"{"version":"0.9.0","url":"https://retype.uriv.me/dl","notes":"Bug fixes"}"#);
         let res = fetch_latest_version(Some(&url), 2.0, Some("0.2.5"));
         let req_text = handle.join().unwrap();
 

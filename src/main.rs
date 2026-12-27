@@ -12,7 +12,7 @@ use retype::detector::LanguageDetector;
 use retype::ipc::send_ipc;
 use retype::keycodes::{string_to_keystrokes, Layout};
 use retype::reports::{format_report_summary_line, load_reports, reports_path};
-use retype::update_check::{format_update_cli_hint, DEFAULT_DOWNLOAD_URL};
+use retype::update_check::{format_update_cli_hint, source_checkout, DEFAULT_DOWNLOAD_URL};
 
 fn print_help() {
     println!(
@@ -180,7 +180,6 @@ fn cmd_status() -> ExitCode {
                 latest,
                 resp["version"].as_str(),
                 None,
-                None,
                 Some(resp["latest_download_url"].as_str().unwrap_or(DEFAULT_DOWNLOAD_URL)),
             );
             println!("Update:       AVAILABLE — {hint}");
@@ -194,12 +193,8 @@ fn cmd_status() -> ExitCode {
 }
 
 fn cmd_update() -> ExitCode {
-    let repo = env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .and_then(|p| p.ancestors().find(|a| a.join(".git").exists()).map(|a| a.to_path_buf()));
-    let Some(repo_dir) = repo else {
-        eprintln!("Download the latest installer from {DEFAULT_DOWNLOAD_URL}");
+    let Some(repo_dir) = source_checkout() else {
+        eprintln!("Download the latest release from {DEFAULT_DOWNLOAD_URL}");
         return ExitCode::FAILURE;
     };
     let pull = Command::new("git")

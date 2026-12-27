@@ -10,7 +10,7 @@
 - **Explicit user-triggered & minimal read-only network actions:**
   1. **An issue report** via the report hotkey (**Double-tap Right Ctrl**, or `retype report`), only when explicitly triggered and only after strict local privacy verification passes (details below).
   2. **`retype update`** (`retype/cli.py`), which runs `git pull --ff-only` when you explicitly invoke it.
-  3. **Anonymous update check (opt-out):** Once every 24 hours (or when you click **Check for Updates…** in the tray), `retype` performs a single anonymous, read-only `GET https://retype.uriv.me/version.json` to compare the latest release version locally against your installed version. No current version, OS, machine ID, or typed text is sent. Disable anytime with `retype updates off` (or `RETYPE_NO_UPDATE_CHECK=1`).
+  3. **Anonymous update check (opt-out):** Once every 24 hours (or when you click **Check for Updates…** in the tray), `retype` performs a single anonymous, read-only `GET https://api.github.com/repos/pupontech/retype/releases/latest` to compare the latest release version locally against your installed version. No current version, OS, machine ID, or typed text is sent. Disable anytime with `retype updates off` (or `RETYPE_NO_UPDATE_CHECK=1`).
 
 ## 2. In-Memory Ring Buffer & Explicit Hotkey Issue Reporting
 

@@ -103,7 +103,7 @@ impl Desktop {
                         st.latest_download_url = res.download_url;
                         let _ = st.save(None);
                         if res.update_available {
-                            format_update_toast(&res.latest_version, Some(VERSION), None, None)
+                            format_update_toast(&res.latest_version, Some(VERSION), None)
                         } else {
                             format!("Retype v{VERSION} is up to date.")
                         }
