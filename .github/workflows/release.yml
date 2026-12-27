@@ -28,6 +28,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      published: ${{ steps.existing.outputs.published }}
     steps:
       - uses: actions/checkout@v7
       - id: ver
@@ -48,6 +49,20 @@ jobs:
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+      # Publishing a draft creates its tag, which starts this workflow again.
+      - id: existing
+        if: github.event_name == 'push' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          ZIP: Retype-${{ steps.ver.outputs.version }}-windows-x64.zip
+        run: |
+          if gh release view "$TAG" --json isDraft,assets \
+              --jq 'select(.isDraft | not) | .assets[].name' | grep -qxF "$ZIP"; then
+            echo "::notice::${TAG} is already published with ${ZIP}, so there is nothing to do."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
 
   build-linux:
     # This fork releases for Windows only.
@@ -103,6 +118,7 @@ jobs:
 
   build-windows:
     needs: resolve-version
+    if: needs.resolve-version.outputs.published != 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
