@@ -391,3 +391,294 @@ fn fixes_webnoise_ctx_and_contraction_adj_sub_safely() {
         );
     }
 }
+
+#[test]
+fn standalone_spelling_list_respects_case_and_ignored_words() {
+    let mut ignore = FxHashSet::default();
+    ignore.insert("recomend".to_string());
+    let det = LanguageDetector::load(&models_dir(), 2, ignore).unwrap();
+    let suggest = |word: &str| {
+        let keys = string_to_keystrokes(word, Layout::Us).unwrap();
+        det.suggest_minor_typo(&keys, Layout::Us, &[]).map(|t| t.to_text)
+    };
+    assert_eq!(suggest("recieve").as_deref(), Some("receive"));
+    assert_eq!(suggest("Definately").as_deref(), Some("Definitely"));
+    for word in ["recomend", "Ture", "ReCieve", "receive", "user_id"] {
+        assert!(suggest(word).is_none(), "unexpected change to {word}");
+    }
+}
+
+#[test]
+fn guards_ues_and_meidval_and_fixes_contractions_and_long_oov() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+
+    // #230: 3-char swap with strong adjacent-key substitution rival (`ues` = `use` vs `yes`)
+    let k_ues = string_to_keystrokes("ues", Layout::Us).unwrap();
+    assert!(
+        det.suggest_minor_typo(&k_ues, Layout::Us, &[]).is_none(),
+        "Must not blindly guess 'ues' -> 'use' without context"
+    );
+    let ctx_use: Vec<String> = ["i", "want", "to"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        det.suggest_minor_typo(&k_ues, Layout::Us, &ctx_use)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("use")
+    );
+
+    // #247: 2-edit contextual rival guard (`meidval` must not become `medical` when `medieval` competes)
+    let k_for = string_to_keystrokes("for", Layout::Us).unwrap();
+    let k_meidval = string_to_keystrokes("meidval", Layout::Us).unwrap();
+    let prev_earlier: Vec<String> = ["castle", "scenario"].iter().map(|s| s.to_string()).collect();
+    let prev_full: Vec<String> = ["castle", "scenario", "for"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        det.suggest_context_typo(&k_for, &k_meidval, Layout::Us, &prev_earlier)
+            .is_none(),
+        "resolve_oov must not replace 'meidval' with 'medical'"
+    );
+    assert!(
+        det.suggest_minor_typo(&k_meidval, Layout::Us, &prev_full)
+            .is_none(),
+        "Contextual OOV rescue must not replace 'meidval' with 'medical'"
+    );
+
+    // #238 & #297: contraction `;` graze next to `'` and internal adjacent-key insertion
+    for (bad, good) in [
+        ("don';t", "don't"),
+        ("Don';t", "Don't"),
+        ("it';s", "it's"),
+        ("can;'t", "can't"),
+        ("dopesn't", "doesn't"),
+        ("coulfdn't", "couldn't"),
+    ] {
+        let ks = string_to_keystrokes(bad, Layout::Us).unwrap();
+        assert_eq!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[])
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(good),
+            "Expected {bad:?} -> {good:?}"
+        );
+    }
+    for safe_contr in ["doesn't", "don't", "pet's", "Sue's", "User's", "foo';"] {
+        let ks = string_to_keystrokes(safe_contr, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not alter {safe_contr:?}"
+        );
+    }
+
+    // #242 & #292: long (9+ char) OOV 1-edit words with strong MLP/CharLM evidence
+    for (bad, good) in [
+        ("dropdowbn", "dropdown"),
+        ("orchestartor", "orchestrator"),
+    ] {
+        let ks = string_to_keystrokes(bad, Layout::Us).unwrap();
+        assert_eq!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[])
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(good),
+            "Expected {bad:?} -> {good:?}"
+        );
+    }
+    for safe_long in [
+        "Dropdowbn",
+        "Orchestartor",
+        "kubernetes",
+        "postgresql",
+        "importante",
+        "entwicklung",
+        "safescript",
+    ] {
+        let ks = string_to_keystrokes(safe_long, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not alter {safe_long:?}"
+        );
+    }
+}
+
+#[test]
+fn fixes_hebrew_switch_guards_morph_swaps_and_rot3_over_spurious_split() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let layouts = [Layout::Us, Layout::Il];
+
+    // #317: IL->US must not switch Hebrew typos to weak `;`-terminated or rare 3-char targets
+    for (he_word, ctx) in [("אךף", 0), ("אךף", 2), ("זןה", 0), ("זןה", 2)] {
+        let ks = string_to_keystrokes(he_word, Layout::Il).unwrap();
+        assert!(
+            det.detect_switch(&ks, Layout::Il, &layouts, ctx).is_none(),
+            "Must not switch {he_word:?} (ctx={ctx})"
+        );
+    }
+    // Genuine English ending in `;` typed in Hebrew still switches cleanly
+    let ks_hello_semi = string_to_keystrokes("יקךךםף", Layout::Il).unwrap();
+    assert_eq!(
+        det.detect_switch(&ks_hello_semi, Layout::Il, &layouts, 0)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("hello;")
+    );
+
+    // #305: 8+ char English compound with 1 adjacent swap typed in Hebrew switches to US
+    let ks_sueprgreen = string_to_keystrokes("דוקפרערקקמ", Layout::Il).unwrap();
+    for ctx in [0, 1] {
+        assert_eq!(
+            det.detect_switch(&ks_sueprgreen, Layout::Il, &layouts, ctx)
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some("sueprgreen"),
+            "Expected IL->US switch for swapped compound (ctx={ctx})"
+        );
+    }
+    // Real long Hebrew words never false-switch
+    for safe_he in ["סופרמרקט", "אופטימיזציה", "האירוניה", "רלוונטי"] {
+        let ks = string_to_keystrokes(safe_he, Layout::Il).unwrap();
+        assert!(
+            det.detect_switch(&ks, Layout::Il, &layouts, 0).is_none(),
+            "Must not switch real Hebrew word {safe_he:?}"
+        );
+    }
+
+    // #307: 1-edit swap in productive OOV morphological words (`uncacehd` -> `uncached`)
+    let ks_uncacehd = string_to_keystrokes("uncacehd", Layout::Us).unwrap();
+    assert_eq!(
+        det.suggest_minor_typo(&ks_uncacehd, Layout::Us, &[])
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("uncached")
+    );
+    for safe_morph in ["uncached", "Uncacehd", "unmerged", "overfitted", "deserialized"] {
+        let ks = string_to_keystrokes(safe_morph, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not alter {safe_morph:?}"
+        );
+    }
+
+    // #302: Hebrew 7+ char 1-edit adjacent-key insertion (`ראלוונטי` -> `רלוונטי`)
+    let ks_he_ins = string_to_keystrokes("ראלוונטי", Layout::Il).unwrap();
+    assert_eq!(
+        det.suggest_minor_typo(&ks_he_ins, Layout::Il, &[])
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("רלוונטי")
+    );
+
+    // #301: 3-char rollover past spurious split (`supergreen now upsports` -> `supports`)
+    let pk_now = string_to_keystrokes("now", Layout::Us).unwrap();
+    let ck_upsports = string_to_keystrokes("upsports", Layout::Us).unwrap();
+    let ear = vec!["supergreen".to_string()];
+    assert_eq!(
+        det.suggest_context_typo(&pk_now, &ck_upsports, Layout::Us, &ear)
+            .map(|(d, _)| d.to_text)
+            .as_deref(),
+        Some("supports")
+    );
+}
+
+#[test]
+fn fixes_reports_334_to_388_with_zero_fp_guards() {
+    let det = LanguageDetector::load(&models_dir(), 2, FxHashSet::default()).unwrap();
+    let layouts = [Layout::Us, Layout::Il];
+
+    // #370 & #388: 3-char US typos/prefixes mid-English sentence must never flip to Hebrew
+    for (word, ctx) in [("fpr", 1), ("fpr", 3), ("cvo", 6)] {
+        let ks = string_to_keystrokes(word, Layout::Us).unwrap();
+        assert!(
+            det.detect_switch(&ks, Layout::Us, &layouts, ctx).is_none(),
+            "Must not switch {word:?} (ctx={ctx})"
+        );
+    }
+    // Genuine Hebrew 3-char words at sentence start still switch cleanly
+    for (keys_us, expected_he) in [("fcr", "כבר"), ("t,v", "אתה"), ("thl", "איך")] {
+        let ks = string_to_keystrokes(keys_us, Layout::Us).unwrap();
+        assert_eq!(
+            det.detect_switch(&ks, Layout::Us, &layouts, 0)
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(expected_he)
+        );
+    }
+
+    // #377: RTL leading `)` paren (`)knru,` -> `)למרות`) switches cleanly while `(hello` stays US
+    let ks_paren_he = string_to_keystrokes(")knru,", Layout::Us).unwrap();
+    assert_eq!(
+        det.detect_switch(&ks_paren_he, Layout::Us, &layouts, 0)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some(")למרות")
+    );
+    let ks_paren_en = string_to_keystrokes("(hello", Layout::Us).unwrap();
+    assert!(det.detect_switch(&ks_paren_en, Layout::Us, &layouts, 0).is_none());
+
+    // #363: function-call / index-open code tokens (`juxt(`, `foo[`, `bar{`) must never be altered
+    for code_tok in ["juxt(", "foo[", "bar{"] {
+        let ks = string_to_keystrokes(code_tok, Layout::Us).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, Layout::Us, &[]).is_none(),
+            "Must not alter code token {code_tok:?}"
+        );
+    }
+
+    // #334, #335, #336, #381, #341, #356, #369, #387: missed typos
+    for (lay, typed, expected) in [
+        (Layout::Il, "אינסטינטק", "אינסטינקט"),
+        (Layout::Il, "ירשרלאים", "ישראלים"),
+        (Layout::Il, "שוקראים", "שקוראים"),
+        (Layout::Il, "בטויפול", "בטיפול"),
+        (Layout::Us, "proviodedrs", "providers"),
+        (Layout::Us, "supprt", "support"),
+        (Layout::Us, "fopr", "for"),
+        (Layout::Us, "ytou", "you"),
+    ] {
+        let ks = string_to_keystrokes(typed, lay).unwrap();
+        assert_eq!(
+            det.suggest_minor_typo(&ks, lay, &[])
+                .map(|d| d.to_text)
+                .as_deref(),
+            Some(expected),
+            "Expected {typed:?} -> {expected:?}"
+        );
+    }
+
+    // #338: contextual `gert` -> `get`
+    let ks_gert = string_to_keystrokes("gert", Layout::Us).unwrap();
+    let ctx_gert: Vec<String> = ["how", "will", "other", "users"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        det.suggest_minor_typo(&ks_gert, Layout::Us, &ctx_gert)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("get")
+    );
+
+    // #367: missing-space split `weeasily` -> `we easily`
+    let ks_we = string_to_keystrokes("weeasily", Layout::Us).unwrap();
+    assert_eq!(
+        det.suggest_missing_space_typo(&ks_we, Layout::Us)
+            .map(|d| d.to_text)
+            .as_deref(),
+        Some("we easily")
+    );
+
+    // Negative safety: real foreign/rare words remain untouched
+    for (lay, safe) in [
+        (Layout::Us, "pour"),
+        (Layout::Us, "sesion"),
+        (Layout::Us, "fptr"),
+        (Layout::Il, "אפוטרופסו"),
+    ] {
+        let ks = string_to_keystrokes(safe, lay).unwrap();
+        assert!(
+            det.suggest_minor_typo(&ks, lay, &[]).is_none(),
+            "Must not alter {safe:?}"
+        );
+    }
+}

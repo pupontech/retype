@@ -410,7 +410,7 @@ pub fn build_menu_entries(ctrl: &TrayController, st: &TrayState) -> Vec<TrayMenu
     };
     entries.push(TrayMenuEntry {
         id: ID_STATUS,
-        label: format!("retype — {status_word} ({layout}) - {} fixes", st.correction_count),
+        label: format!("retype — {status_word} ({layout}) · {} fixes", st.correction_count),
         enabled: false,
         checked: None,
         is_separator: false,
@@ -623,6 +623,17 @@ mod linux_tray {
             self.ctrl.handle_menu_action(ID_DASHBOARD);
         }
 
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            eprintln!(
+                "[INFO] Taskbar tray host offline ({reason:?}); waiting for StatusNotifierWatcher"
+            );
+            true
+        }
+
+        fn watcher_online(&self) {
+            eprintln!("[INFO] Taskbar tray icon connected");
+        }
+
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
             let st = (self.ctrl.get_state)();
@@ -790,13 +801,19 @@ mod linux_tray {
                 shake_frame: 0,
             };
             use ksni::blocking::TrayMethods;
-            match tray.spawn() {
+            // Start even if org.kde.StatusNotifierWatcher isn't on D-Bus yet (e.g., at login
+            // before GNOME Shell's AppIndicators extension finishes loading); ksni listens for
+            // NameOwnerChanged and registers automatically once the tray host comes online.
+            match tray.assume_sni_available(true).spawn() {
                 Ok(handle) => {
                     self.ksni_handle = Some(handle);
                     self.started = true;
                     true
                 }
-                Err(_) => false,
+                Err(e) => {
+                    eprintln!("[WARN] Taskbar tray icon unavailable: {e}");
+                    false
+                }
             }
         }
 
@@ -1221,9 +1238,10 @@ mod mac_tray {
                 };
                 if let Some(&item) = self.items.get(&ID_STATUS) {
                     let s = format!(
-                        "retype — {} ({}) - {} fixes",
+                        "retype — {} ({}) · {} fixes",
                         if st.enabled { "Active" } else { "Paused" },
-                        layout, st.correction_count
+                        layout,
+                        st.correction_count
                     );
                     msg_void_id(item, sel(b"setTitle:\0"), nsstring(&s));
                 }
@@ -1652,8 +1670,9 @@ mod win_tray {
 
         AppendMenuW(hmenu, MF_STRING, ID_DASHBOARD as usize, to_wide("Open dashboard").as_ptr());
         let status_w = to_wide(&format!(
-            "retype — {} ({layout})",
-            if st.enabled { "Active" } else { "Paused" }
+            "retype — {} ({layout}) · {} fixes",
+            if st.enabled { "Active" } else { "Paused" },
+            st.correction_count
         ));
         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_STATUS as usize, status_w.as_ptr());
 

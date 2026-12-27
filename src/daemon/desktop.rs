@@ -8,8 +8,7 @@ pub(super) struct Desktop {
     messages: Receiver<String>,
     popups: crate::popup::Publisher,
     seen: u64,
-    /// Start-at-Login as last read from the system. Reading it runs a process, so it is
-    /// read at startup and after each toggle, not on every tick.
+    /// Start-at-Login as last read from the system (read at startup and after each toggle).
     autostart_supported: bool,
     autostart_enabled: Arc<AtomicBool>,
 }
@@ -35,8 +34,9 @@ impl RetypeDaemon {
 impl Desktop {
     pub(super) fn new(daemon: &RetypeDaemon, layout: Layout) -> Self {
         let autostart_supported = crate::autostart::is_autostart_supported();
-        let autostart_enabled =
-            Arc::new(AtomicBool::new(autostart_supported && crate::autostart::is_autostart_enabled()));
+        let autostart_enabled = Arc::new(AtomicBool::new(
+            autostart_supported && crate::autostart::is_autostart_enabled(),
+        ));
         let mut initial = daemon.tray_state(layout);
         initial.autostart_supported = autostart_supported;
         initial.autostart_enabled = autostart_enabled.load(Ordering::SeqCst);
@@ -79,9 +79,11 @@ impl Desktop {
             set_autostart: autostart_supported.then(|| -> Arc<dyn Fn(bool) + Send + Sync> {
                 Arc::new(move |v| {
                     if !crate::autostart::set_autostart(v) {
-                        eprintln!("[WARN] Could not turn Start at Login {}", if v { "on" } else { "off" });
+                        eprintln!(
+                            "[WARN] Could not turn Start at Login {}",
+                            if v { "on" } else { "off" }
+                        );
                     }
-                    // Show what the system now says, whether or not the change worked.
                     autostart.store(crate::autostart::is_autostart_enabled(), Ordering::SeqCst);
                 })
             }),
@@ -118,6 +120,7 @@ impl Desktop {
         if daemon.config.tray_enabled {
             let mut handle = TrayHandle::new(Arc::new(ctrl));
             if handle.start() {
+                eprintln!("[INFO] Taskbar tray icon active");
                 tray = handle;
             }
         }

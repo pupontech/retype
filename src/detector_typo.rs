@@ -305,15 +305,17 @@ fn is_url_or_code_token(s: &str) -> bool {
 }
 
 fn strip_outer_punct(s: &str, layout: Layout) -> &str {
-    let trim_chars: &[char] = match layout {
-        Layout::Us => &[
-            '.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', '-',
-        ],
-        Layout::Il => &[
-            '.', '!', '?', ':', '"', '(', ')', '[', ']', '{', '}', '<', '>', '-',
-        ],
+    // Asymmetric lead/trail stripping: never strip trailing opening brackets `(`, `[`, `{`
+    // so code calls/indexing (`juxt(`, `foo[`, `bar{`) stay untouched.
+    let lead_chars: &[char] = match layout {
+        Layout::Us => &['.', ',', '!', '?', ';', ':', '"', '\'', '(', '[', '{', '<', '-'],
+        Layout::Il => &['.', '!', '?', ':', '"', '(', ')', '[', '{', '<', '-'],
     };
-    s.trim_matches(trim_chars)
+    let trail_chars: &[char] = match layout {
+        Layout::Us => &['.', ',', '!', '?', ';', ':', '"', '\'', ')', ']', '}', '>', '-'],
+        Layout::Il => &['.', '!', '?', ':', '"', ')', ']', '}', '>', '-'],
+    };
+    s.trim_start_matches(lead_chars).trim_end_matches(trail_chars)
 }
 
 fn is_valid_script(word: &str, layout: Layout) -> bool {
@@ -599,6 +601,38 @@ fn fix_en_contraction(lower: &str, is_title: bool, wf: &WordFreqTable) -> Option
             return Some(target.to_string());
         }
     }
+    // 6) Unique internal single adjacent-key insertion: e.g. `dopesn't` -> `doesn't`, `coulfdn't` -> `couldn't`
+    if wf.zipf(lower) < 2.0 && chars.iter().filter(|&&c| c == '\'').count() == 1 {
+        let mut unique: Option<String> = None;
+        let mut count = 0usize;
+        for i in 1..n - 1 {
+            if chars[i] == '\'' {
+                continue;
+            }
+            let adj_left = chars[i - 1] != '\'' && keys_adjacent(chars[i], chars[i - 1], Layout::Us);
+            let adj_right = chars[i + 1] != '\'' && keys_adjacent(chars[i], chars[i + 1], Layout::Us);
+            if !(adj_left || adj_right) {
+                continue;
+            }
+            let cand = splice_delete(&chars, i);
+            if EN_CONTRACTIONS.contains(&cand.as_str()) && unique.as_deref() != Some(cand.as_str()) {
+                unique = Some(cand);
+                count += 1;
+                if count > 1 {
+                    break;
+                }
+            }
+        }
+        if count == 1 {
+            let target = unique.unwrap();
+            if let Some(stem) = lower.strip_suffix("'s") {
+                if is_title || stem.chars().count() < 3 || wf.zipf(stem) >= 2.8 {
+                    return None;
+                }
+            }
+            return Some(target);
+        }
+    }
     None
 }
 
@@ -635,7 +669,7 @@ fn try_context_real_word_fix(
     let engine = det.typo_engine(layout);
     let aligned = engine.retrieve_and_align(lower, 8);
     let mut cands = vec![lower.to_string()];
-    let mut cand_meta: Vec<(String, f32, f32)> = Vec::new();
+    let mut cand_meta: Vec<(String, f32, f32, bool)> = Vec::new();
     for (w, z, al) in aligned {
         if al.dl_ops == 1
             && al.cost <= 0.90
@@ -643,8 +677,9 @@ fn try_context_real_word_fix(
             && (!is_webnoise || (al.sub_adj == 0 && al.sub_far == 0 && z >= 5.0))
             && !is_us_uk_spelling_twin(lower, &w)
         {
+            let is_dbl_adj_ins = al.ins_dbl_adj == 1 && al.cost <= 0.45 && z >= cur_z + 3.2;
             cands.push(w.clone());
-            cand_meta.push((w, z, al.cost));
+            cand_meta.push((w, z, al.cost, is_dbl_adj_ins));
         }
     }
     if cand_meta.is_empty() {
@@ -667,8 +702,13 @@ fn try_context_real_word_fix(
     let (best_lp, meta_idx) = best?;
     let gain = best_lp - cur_lp;
     let margin = best_lp - second_lp;
-    if gain >= min_gain && best_lp >= min_best_lp && (!is_webnoise || margin >= 3.0) {
-        let (ref target, tz, _) = cand_meta[meta_idx];
+    let (ref target, tz, _, is_dbl_adj_ins) = cand_meta[meta_idx];
+    let eff_min_gain = if !is_webnoise && cur_z < 3.05 && is_dbl_adj_ins {
+        8.5
+    } else {
+        min_gain
+    };
+    if gain >= eff_min_gain && best_lp >= min_best_lp && (!is_webnoise || margin >= 3.0) {
         if is_webnoise {
             let lm = det.lm(layout);
             if lm.mean_log_prob(target) - lm.mean_log_prob(lower) < 0.15 {
@@ -809,10 +849,33 @@ fn suggest_minor_typo_inner(
     } else {
         core.to_string()
     };
+    // Adjacent `;` graze right next to `'` in English contractions (`don';t` -> `don't`, `it';s` -> `it's`)
+    if layout == Layout::Us
+        && !det.ignore_words.contains(&lower)
+        && !det.ignore_words.contains(&raw.to_lowercase())
+        && (lower.contains("';") || lower.contains(";'"))
+    {
+        let cleaned = lower.replace("';", "'").replace(";'", "'");
+        if cleaned.matches('\'').count() == 1 && EN_CONTRACTIONS.contains(&cleaned.as_str()) {
+            return make_decision(
+                layout,
+                &raw,
+                lead,
+                core,
+                trail,
+                &cleaned,
+                "contraction",
+                format!("typo:contraction({lower}->{cleaned})"),
+            );
+        }
+    }
     if det.ignore_words.contains(&lower)
         || det.ignore_words.contains(&raw.to_lowercase())
         || !is_valid_script(&lower, layout)
     {
+        return None;
+    }
+    if layout == Layout::Us && matches!(lower.as_str(), "tbh" | "sdk" | "otp") {
         return None;
     }
     if lower.contains('"') {
@@ -920,8 +983,38 @@ fn suggest_minor_typo_inner(
             }
             if !swap_cands.is_empty() {
                 swap_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                if swap_cands.len() == 1 || (swap_cands[0].0 - swap_cands[1].0) >= 1.3 {
-                    let (cz, ref cand) = swap_cands[0];
+                let (cz, ref cand) = swap_cands[0];
+                // Check for a competing 1-char keyboard-adjacent substitution rival
+                // (e.g. `ues`: swap `use` vs adj-sub `yes`, `ahd`: `had` vs `and`).
+                let adj_rival = if layout == Layout::Us {
+                    let alpha = alphabet_chars(Layout::Us);
+                    let mut best_adj: Option<(f32, String)> = None;
+                    for pos in 0..3 {
+                        for ch in alpha.chars() {
+                            if ch != chars[pos] && keys_adjacent(chars[pos], ch, Layout::Us) {
+                                let sub = splice_sub(&chars, pos, ch);
+                                if sub != *cand {
+                                    let sz = wf.zipf(&sub);
+                                    if sz >= (cz - 1.0).max(5.0)
+                                        && best_adj.as_ref().map_or(true, |(bz, _)| sz > *bz)
+                                    {
+                                        best_adj = Some((sz, sub));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    best_adj.map(|(_, w)| w)
+                } else {
+                    None
+                };
+                let ambig_rival: Option<String> =
+                    if swap_cands.len() > 1 && (swap_cands[0].0 - swap_cands[1].0) < 1.3 {
+                        Some(swap_cands[1].1.clone())
+                    } else {
+                        adj_rival
+                    };
+                if ambig_rival.is_none() {
                     return make_decision(
                         layout,
                         &raw,
@@ -933,32 +1026,28 @@ fn suggest_minor_typo_inner(
                         format!("typo:swap(z:{cur_z:.1}->{cz:.1})"),
                     );
                 } else if !prev_words.is_empty() {
-                    // Ambiguous 2-way 3-char swap (e.g. `hwo` -> `who`/`how`, `onw` -> `now`/`own`):
+                    // Ambiguous 2-way 3-char typo (`hwo` -> `who`/`how`, `ues` -> `use`/`yes`):
                     // disambiguate with ContextGRU-LM rather than guessing blindly by Zipf.
                     if let Some(ctx) = det.ctx(layout) {
-                        let cands = vec![
-                            lower.clone(),
-                            swap_cands[0].1.clone(),
-                            swap_cands[1].1.clone(),
-                        ];
+                        let rival = ambig_rival.unwrap();
+                        let cands = vec![lower.clone(), cand.clone(), rival];
                         let sc = ctx.score_candidates(prev_words, &cands, &[]);
                         if sc.len() == 3 {
                             let (best_idx, best_lp, second_lp) = if sc[1] >= sc[2] {
-                                (0usize, sc[1], sc[2])
+                                (1usize, sc[1], sc[2])
                             } else {
-                                (1usize, sc[2], sc[1])
+                                (2usize, sc[2], sc[1])
                             };
                             let gain = best_lp - sc[0];
                             let margin = best_lp - second_lp;
                             if best_lp >= -8.0 && margin >= 1.25 && gain >= 6.0 {
-                                let (_, ref cand) = swap_cands[best_idx];
                                 return make_decision(
                                     layout,
                                     &raw,
                                     lead,
                                     core,
                                     trail,
-                                    cand,
+                                    &cands[best_idx],
                                     "ctx",
                                     format!(
                                         "typo:swap-ctx(lp:{best_lp:.1}, gain:{gain:+.1}, m:{margin:+.1})"
@@ -1603,6 +1692,63 @@ fn suggest_minor_typo_inner(
         }
     }
 
+    // Productive OOV morphological 1-edit swap/repeat fix (e.g. `uncacehd` -> `uncached`,
+    // `unmreged` -> `unmerged`) when the target is an attested prefix+stem or stem+suffix form
+    // absent from wordfreq and no attested 1-edit rival competes.
+    if layout == Layout::Us
+        && !is_title
+        && cur_z == 0.0
+        && clen >= 7
+        && !is_morph
+        && !is_strong_compound
+        && split_z < 3.0
+        && !cands_rs.is_empty()
+    {
+        let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
+        if cur_lm <= -2.75 {
+            let has_attested_dl1 = cands_rep
+                .iter()
+                .chain(cands_swap.iter())
+                .chain(cands_omit.iter())
+                .chain(cands_ins.iter())
+                .any(|c| wf.zipf(c) >= 2.5);
+            if !has_attested_dl1 {
+                let w2z = &engine.index.word_to_zipf;
+                let mut morph_cands: Vec<&String> = cands_rs
+                    .iter()
+                    .filter(|c| {
+                        wf.zipf(c) == 0.0
+                            && c.starts_with(chars[0])
+                            && !det.ignore_words.contains(c.as_str())
+                            && is_valid_morph_form(c, Layout::Us, w2z, true)
+                    })
+                    .collect();
+                if morph_cands.len() == 1 {
+                    let best = morph_cands.remove(0);
+                    let best_lm = lm.mean_log_prob(best);
+                    let dlm = best_lm - cur_lm;
+                    if best_lm >= -2.40 && dlm >= 0.75 {
+                        let kind = if cands_rep.contains(best) {
+                            "repeat"
+                        } else {
+                            "swap"
+                        };
+                        return make_decision(
+                            layout,
+                            &raw,
+                            lead,
+                            core,
+                            trail,
+                            best,
+                            kind,
+                            format!("typo:{kind}(morph, Δlm:{dlm:+.2})"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // US len == 4 attested lowercase swap tiers (`godo` -> `good`, `liek` -> `like`, `tiem` -> `time`)
     if us_attested_short && !is_title && clen == 4 && !cands_swap.is_empty() {
         let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
@@ -1798,6 +1944,57 @@ fn suggest_minor_typo_inner(
                             format!("typo:omit(deep10, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
                         );
                     }
+                }
+            }
+        }
+
+        // US len == 6 low-Zipf web-noise internal omission (`supprt` -> `support`)
+        if layout == Layout::Us
+            && !is_title
+            && clen == 6
+            && cur_z > 0.0
+            && cur_z <= 1.2
+            && split_z < 3.0
+        {
+            let int6: FxHashSet<String> = cands_omit
+                .iter()
+                .filter(|c| c.starts_with(chars[0]) && c.ends_with(chars[5]))
+                .cloned()
+                .collect();
+            if let Some((best, bz, dlm)) = pick_best(
+                &int6,
+                &lower,
+                cur_z,
+                &mut cur_lm_cache,
+                wf,
+                lm,
+                5.2,
+                1.5,
+                4.0,
+                1.00,
+                None,
+            ) {
+                if !has_dl1_rival(
+                    &chars,
+                    &lower,
+                    &best,
+                    (bz - 1.3).max(2.5),
+                    &cands_rep,
+                    &cands_swap,
+                    &cands_omit,
+                    layout,
+                    wf,
+                ) {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &best,
+                        "omit",
+                        format!("typo:omit(int6-lowz, z:{cur_z:.1}->{bz:.1}, Δlm:{dlm:+.2})"),
+                    );
                 }
             }
         }
@@ -2139,6 +2336,73 @@ fn suggest_minor_typo_inner(
         }
     }
 
+    // Lowercase 4-char US internal adjacent-key fat-finger into ultra-high-freq 3-char word
+    // (`fopr` -> `for`, `ytou` -> `you`). Verified 0-FP on all 78k dictionary OOV words and foreign/code terms.
+    if layout == Layout::Us && !is_title && clen == 4 && cur_z == 0.0 && !is_morph {
+        let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
+        if cur_lm <= -3.20 {
+            let mut cands_ins4: FxHashSet<String> = FxHashSet::default();
+            for i in 1..3 {
+                if keys_adjacent(chars[i], chars[i - 1], Layout::Us)
+                    || keys_adjacent(chars[i], chars[i + 1], Layout::Us)
+                {
+                    let c = splice_delete(&chars, i);
+                    if c != lower {
+                        cands_ins4.insert(c);
+                    }
+                }
+            }
+            if let Some((best, bz, dlm)) = pick_best(
+                &cands_ins4,
+                &lower,
+                cur_z,
+                &mut cur_lm_cache,
+                wf,
+                lm,
+                6.4,
+                1.5,
+                6.4,
+                1.20,
+                Some(-2.10),
+            ) {
+                let del_swap_floor = (bz - 2.0).max(3.5);
+                let has_struct_rival = cands_rep
+                    .iter()
+                    .chain(cands_swap.iter())
+                    .chain(cands_omit.iter())
+                    .any(|c| c != &best && c != &lower && wf.zipf(c) >= del_swap_floor)
+                    || (0..clen).any(|j| {
+                        let d = splice_delete(&chars, j);
+                        d != best && d != lower && wf.zipf(&d) >= del_swap_floor
+                    });
+                let adj_sub_floor = (bz - 1.5).max(4.5);
+                let alpha = alphabet_chars(Layout::Us);
+                let has_adj_sub_rival = (0..clen).any(|j| {
+                    alpha.chars().any(|ch| {
+                        ch != chars[j]
+                            && keys_adjacent(chars[j], ch, Layout::Us)
+                            && {
+                                let sub = splice_sub(&chars, j, ch);
+                                sub != best && wf.zipf(&sub) >= adj_sub_floor
+                            }
+                    })
+                });
+                if !has_struct_rival && !has_adj_sub_rival {
+                    return make_decision(
+                        layout,
+                        &raw,
+                        lead,
+                        core,
+                        trail,
+                        &best,
+                        "insert",
+                        format!("typo:insert(ins4, z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
+                    );
+                }
+            }
+        }
+    }
+
     // Lowercase 5-char internal single-char insertion into ultra-high-freq 4-char word (`whajt` -> `what`)
     if layout == Layout::Us && !is_title && clen == 5 && cur_z < 2.6 && !is_morph {
         let mut cands_ins5: FxHashSet<String> = FxHashSet::default();
@@ -2457,6 +2721,60 @@ fn suggest_minor_typo_inner(
             && pred.runner_up_align.map_or(true, |r| {
                 r.cost >= pred.align.cost + 0.30 || pred.target_zipf >= pred.runner_up_zipf + 1.5
             });
+        let strong_oov_long_1edit = layout == Layout::Us
+            && !is_title
+            && cur_z == 0.0
+            && clen >= 9
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 1
+            && pred.align.cost <= 0.60
+            && pred.prob >= 0.90
+            && delta_lm >= 0.45
+            && pred.target_zipf >= 2.0
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_he_oov_adj_ins = layout == Layout::Il
+            && cur_z == 0.0
+            && clen >= 7
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 1
+            && (pred.align.ins_adj + pred.align.ins_dbl_adj) == 1
+            && pred.align.cost <= 0.60
+            && ((pred.prob >= 0.92 && delta_lm >= 0.25 && pred.target_zipf >= 4.0)
+                || (pred.align.ins_dbl_adj == 1
+                    && pred.align.cost <= 0.40
+                    && pred.prob >= 0.84
+                    && delta_lm >= 0.35
+                    && pred.target_zipf >= 4.2))
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_he_oov_swap = layout == Layout::Il
+            && cur_z == 0.0
+            && clen >= 7
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 1
+            && (pred.align.swap_xhand + pred.align.swap_shand) == 1
+            && pred.align.cost <= 0.45
+            && pred.prob >= 0.88
+            && delta_lm >= 0.15
+            && pred.target_zipf >= 3.4
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.50);
+        let strong_oov_long_edit2 = cur_z == 0.0
+            && !is_title
+            && clen >= 8
+            && !is_morph
+            && split_z < 3.0
+            && first_match
+            && pred.align.dl_ops == 2
+            && pred.align.cost <= 1.15
+            && pred.prob >= 0.82
+            && delta_lm >= 1.00
+            && pred.target_zipf >= 4.0
+            && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.45);
         let strong_oov_swap_or_double = cur_z == 0.0
             && first_match
             && pred.align.cost <= 0.90
@@ -2509,6 +2827,10 @@ fn suggest_minor_typo_inner(
             && (pred.prob >= threshold
                 || nearby
                 || strong_oov_1edit
+                || strong_oov_long_1edit
+                || strong_he_oov_adj_ins
+                || strong_he_oov_swap
+                || strong_oov_long_edit2
                 || strong_oov_swap_or_double
                 || strong_oov_rot3
                 || strong_low_zipf_1edit)
@@ -2545,9 +2867,23 @@ fn suggest_minor_typo_inner(
         // Contextual OOV rescue using ContextGRU-LM when MLP is borderline
         if !prev_words.is_empty() && cur_z == 0.0 && pred.prob >= 0.45 && pred.align.cost <= 1.2 {
             if let Some(ctx) = det.ctx(layout) {
-                let cands = vec![lower.clone(), pred.target.clone()];
+                let mut cands = vec![lower.clone(), pred.target.clone()];
+                let has_rival = pred
+                    .runner_up
+                    .as_ref()
+                    .is_some_and(|ru| ru != &pred.target && pred.runner_up_zipf >= 3.0);
+                if has_rival {
+                    cands.push(pred.runner_up.clone().unwrap());
+                }
                 let scores = ctx.score_candidates(prev_words, &cands, &[]);
-                if scores.len() == 2 && (scores[1] - scores[0]) >= 3.5 && scores[1] >= -10.5 {
+                let min_rival_margin = if pred.align.dl_ops >= 2 { 2.5 } else { 1.5 };
+                let rival_ok =
+                    !has_rival || (scores.len() == 3 && (scores[1] - scores[2]) >= min_rival_margin);
+                if scores.len() >= 2
+                    && (scores[1] - scores[0]) >= 3.5
+                    && scores[1] >= -10.5
+                    && rival_ok
+                {
                     return make_decision(
                         layout,
                         &raw,
@@ -2568,12 +2904,12 @@ fn suggest_minor_typo_inner(
         }
     }
 
-    // Contextual rescue for rare web-noise words (0 < cur_z <= 2.0) that fell through OOV rules
-    // (e.g. `and weer` -> `were`, `i anm` -> `am`, `confirm you relased` -> `released`)
+    // Contextual rescue for rare / web-noise words (0 < cur_z < 3.05) that fell through OOV rules
+    // (e.g. `and weer` -> `were`, `i anm` -> `am`, `confirm you relased` -> `released`, `users gert` -> `get`)
     if layout == Layout::Us
         && !prev_words.is_empty()
         && cur_z > 0.0
-        && cur_z <= 2.0
+        && cur_z < 3.05
         && !is_valid_morph_form(&lower, layout, &engine.index.word_to_zipf, false)
     {
         if let Some(ctx_dec) = try_context_real_word_fix(

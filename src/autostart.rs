@@ -10,8 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// `reg.exe` without a console window: the release build has no console of its own,
-/// so a plain spawn would flash one each time the tray reads or changes the setting.
+/// `reg.exe` without a console window flash on Windows.
 #[cfg(target_os = "windows")]
 fn reg_command() -> Command {
     use std::os::windows::process::CommandExt;
@@ -42,8 +41,7 @@ pub fn launch_command() -> Vec<String> {
     vec![exe, "run".to_string()]
 }
 
-/// `canonicalize` returns `\\?\C:\...` on Windows. Write the plain form into login entries,
-/// which is what every other program puts there and what the shell expects to run.
+/// `canonicalize` returns `\\?\C:\...` on Windows. Write the plain form into login entries.
 fn without_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -351,17 +349,20 @@ pub fn set_autostart(enabled: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn login_entries_use_plain_windows_paths() {
         assert_eq!(
-            super::without_verbatim_prefix(r"\\?\C:\Users\a\Retype.exe"),
+            without_verbatim_prefix(r"\\?\C:\Users\a\Retype.exe"),
             r"C:\Users\a\Retype.exe"
         );
-        assert_eq!(super::without_verbatim_prefix(r"\\?\UNC\srv\share\r.exe"), r"\\srv\share\r.exe");
-        assert_eq!(super::without_verbatim_prefix("/usr/bin/retype"), "/usr/bin/retype");
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\srv\share\r.exe"),
+            r"\\srv\share\r.exe"
+        );
+        assert_eq!(without_verbatim_prefix("/usr/bin/retype"), "/usr/bin/retype");
     }
-
-    use super::*;
 
     #[test]
     fn test_paths() {

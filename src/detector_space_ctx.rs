@@ -1257,6 +1257,18 @@ fn resolve_oov(
     {
         return None;
     }
+    // For 2+-edit neural-oov candidates, require a clear raw contextual log-prob margin over
+    // competing plausible 2-edit dictionary words (e.g. `meidval`: `medical` vs `medieval`).
+    if al1.dl_ops >= 2
+        && scored.iter().skip(1).any(|(_, lp2, _, _, z2, al2)| {
+            al2.dl_ops == 2
+                && *z2 >= 3.5
+                && al2.cost <= al1.cost + 0.40
+                && (lp1 - lp2) < 2.5
+        })
+    {
+        return None;
+    }
 
     // Protect lowercase missed-space merges of 'i' + attested English word
     if layout == Layout::Us
@@ -1320,7 +1332,20 @@ fn resolve_oov(
             && al1.dl_ops == 1
             && (al1.swap_xhand + al1.swap_shand) == 1;
         let is_pure_omit2 = t_len >= 7 && split_z < 5.0 && al1.dl_ops == 2 && al1.del_cnt == 2;
-        if !(is_pure_omit || is_pure_dbl || is_pure_swap || is_pure_omit2) {
+        let is_pure_rot3 = t_len >= 7
+            && w1_len == t_len
+            && split_z < 5.2
+            && al1.dl_ops == 2
+            && al1.rot3_cnt == 1
+            && al1.cost <= 1.00
+            && {
+                let mut st = t_chars.clone();
+                let mut sw = w1_chars.clone();
+                st.sort_unstable();
+                sw.sort_unstable();
+                st == sw
+            };
+        if !(is_pure_omit || is_pure_dbl || is_pure_swap || is_pure_omit2 || is_pure_rot3) {
             return None;
         }
         let lp_split = ctx_lm.score_candidates(prev_words, &[split_a], &[split_b])[0];
@@ -1330,6 +1355,8 @@ fn resolve_oov(
             4.5
         } else if is_pure_omit2 {
             8.5
+        } else if is_pure_rot3 {
+            6.0
         } else {
             10.0
         };
@@ -1340,6 +1367,11 @@ fn resolve_oov(
             return None;
         }
         if is_pure_omit2 && (lp1 < -10.0 || gain1 < 12.0 || nc_gain < 10.0 || margin < 7.0) {
+            return None;
+        }
+        if is_pure_rot3
+            && (z1 < 4.0 || lp1 < -14.0 || gain1 < 8.0 || nc_gain < 8.0 || margin < 4.0)
+        {
             return None;
         }
     }
@@ -2796,7 +2828,18 @@ pub fn suggest_missing_space_typo(
                             + lm.mean_log_prob(b) * b.len() as f32)
                             / low_len as f32)
                             - w_lm;
-                        if (zb_comp >= 4.0 && dlm >= 0.40) || (zb >= 3.5 && dlm >= 0.45) {
+                        let min_dlm = if zb >= 4.5
+                            && !is_valid_morph_form(
+                                &low,
+                                Layout::Us,
+                                &det.typo_engine(Layout::Us).index.word_to_zipf,
+                                false,
+                            ) {
+                            0.38
+                        } else {
+                            0.45
+                        };
+                        if (zb_comp >= 4.0 && dlm >= 0.40) || (zb >= 3.5 && dlm >= min_dlm) {
                             zb = zb.max(zb_comp);
                             ok = true;
                         }

@@ -49,34 +49,65 @@ pub fn send_ipc(cmd: &str) -> Option<serde_json::Value> {
 
 #[cfg(windows)]
 mod windows {
+    use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     #[cfg(not(test))]
     use std::hash::{Hash, Hasher};
     use std::io::{self, BufRead, BufReader, Read, Write};
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::{
-        Foundation::{
-            GetLastError, LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
-        },
-        Security::{
-            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SECURITY_ATTRIBUTES,
-        },
-        Storage::FileSystem::{
-            FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS,
-        },
-        System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
-        },
-    };
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const SECURITY_ANONYMOUS: u32 = 0x0000_0000;
+
+    #[repr(C)]
+    struct SECURITY_ATTRIBUTES {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *const SECURITY_ATTRIBUTES,
+        ) -> *mut c_void;
+        fn ConnectNamedPipe(h_named_pipe: *mut c_void, lp_overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: *mut c_void) -> i32;
+        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
+
     fn pipe_name() -> String {
         #[cfg(test)]
         return format!(r"\\.\pipe\retype-test-{}", std::process::id());
@@ -88,6 +119,7 @@ mod windows {
             format!(r"\\.\pipe\retype-{:016x}", hash.finish())
         }
     }
+
     fn create_pipe() -> io::Result<File> {
         unsafe {
             let mut descriptor = ptr::null_mut();
@@ -102,9 +134,9 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             let security = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
+                n_length: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lp_security_descriptor: descriptor,
+                b_inherit_handle: 0,
             };
             // Duplex, first instance, byte mode, blocking, reject remote clients.
             let handle = CreateNamedPipeW(
@@ -125,10 +157,12 @@ mod windows {
             Ok(File::from_raw_handle(handle))
         }
     }
+
     pub struct Request {
         pub command: String,
         pub reply: Sender<serde_json::Value>,
     }
+
     pub fn listen() -> io::Result<Receiver<Request>> {
         let first = create_pipe()?;
         let (tx, rx) = mpsc::channel::<Request>();
@@ -137,7 +171,6 @@ mod windows {
             .spawn(move || {
                 let mut pipe = first;
                 loop {
-                    use std::os::windows::io::AsRawHandle;
                     let connected = unsafe {
                         ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) != 0
                             || GetLastError() == ERROR_PIPE_CONNECTED
@@ -161,7 +194,6 @@ mod windows {
                             }
                             if let Ok(value) = response.recv_timeout(Duration::from_secs(3)) {
                                 if writeln!(pipe, "{value}").is_ok() {
-                                    // Wait for the client to consume the reply before disconnecting.
                                     unsafe {
                                         FlushFileBuffers(pipe.as_raw_handle());
                                     }
@@ -176,12 +208,11 @@ mod windows {
             })?;
         Ok(rx)
     }
+
     pub fn send(cmd: &str) -> Option<serde_json::Value> {
-        use std::os::windows::fs::OpenOptionsExt;
         let name = pipe_name();
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(1);
         let mut pipe = loop {
-            // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS prevents server impersonation.
             match OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -191,7 +222,7 @@ mod windows {
                 Ok(pipe) => break pipe,
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                        && std::time::Instant::now() < deadline =>
+                        && Instant::now() < deadline =>
                 {
                     std::thread::sleep(Duration::from_millis(10))
                 }

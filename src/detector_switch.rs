@@ -127,7 +127,7 @@ fn is_non_prose_char(c: char) -> bool {
 
 #[inline]
 fn is_leading_sigil(c: char) -> bool {
-    matches!(c, '@' | '#' | ':')
+    matches!(c, '@' | '#' | ':' | '(' | ')')
 }
 
 #[inline]
@@ -381,6 +381,22 @@ fn distinct_char_count(s: &str) -> usize {
         seen.insert(ch);
     }
     seen.len()
+}
+
+fn has_leading_run_en_word(wf_en: &WordFreqTable, word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let run_len = bytes.iter().take_while(|&&b| b == first).count();
+    if run_len < 3 {
+        return false;
+    }
+    let tail = &word[run_len..];
+    tail.len() >= 2 && wf_en.zipf(tail) >= 4.5
 }
 
 fn target_compound_zipf(wf_en: &WordFreqTable, word: &str) -> f32 {
@@ -855,6 +871,12 @@ impl LanguageDetector {
         if self.ignore_words.contains(&cur_core.to_lowercase()) {
             return None;
         }
+        // Common short English abbreviations that map to Hebrew words (`tbh` -> `אני`,
+        // `sdk` -> `דגל`): skip standalone auto-switch while still allowing
+        // `should_back_correct` to rescue them when followed by Hebrew words.
+        if current_layout == Layout::Us && matches!(cur_core.to_lowercase().as_str(), "tbh" | "sdk") {
+            return None;
+        }
 
         let scores = self.score_all(eval_keys, available_layouts);
         let cur_score = scores.iter().find(|s| s.layout == current_layout)?;
@@ -940,6 +962,43 @@ impl LanguageDetector {
                         }
                     }
                 }
+                // 8+ char English word or compound typed in Hebrew with a single adjacent swap
+                // (e.g. `דוקפרערקקמ` -> `sueprgreen`, 1 swap from `supergreen`).
+                if cand.zipf == 0.0
+                    && !slash_prefix
+                    && tgt_core_len >= 8
+                    && eff_cur.lm_score <= -4.40
+                    && cand.lm_score >= -3.60
+                    && (cand.lm_score - eff_cur.lm_score) >= 1.50
+                    && !self.is_known_prefix(eval_keys, Layout::Il)
+                    && self.suggest_minor_typo(eval_keys, Layout::Il, &[]).is_none()
+                {
+                    let bytes = tgt_core.as_bytes();
+                    let mut best_sw_z = 0.0f32;
+                    for i in 0..bytes.len() - 1 {
+                        if bytes[i] == bytes[i + 1] {
+                            continue;
+                        }
+                        let mut sw = bytes.to_vec();
+                        sw.swap(i, i + 1);
+                        if let Ok(sw_s) = std::str::from_utf8(&sw) {
+                            let sz = self
+                                .wf_en
+                                .zipf(sw_s)
+                                .max(target_compound_zipf(&self.wf_en, sw_s));
+                            if sz >= 4.0
+                                && sz > best_sw_z
+                                && self.lm_en.mean_log_prob(sw_s) >= -2.35
+                            {
+                                best_sw_z = sz;
+                            }
+                        }
+                    }
+                    if best_sw_z >= 4.0 {
+                        cand.zipf = best_sw_z;
+                        cand.total = cand.lm_score + ZIPF_WEIGHT * best_sw_z;
+                    }
+                }
             }
 
             // Protect 1-letter + comma/dot English fragments ('e,', 'a.', etc.)
@@ -1014,23 +1073,56 @@ impl LanguageDetector {
                 }
             }
 
-            // Guard 3-char rare targets (e.g. Hebrew typo "אםז" -> Latin "toz" z=1.61)
-            if tgt_core_len == 3 && !slash_prefix && !il_to_us_acronym && cand.zipf > 0.0 && cand.zipf < 2.0 {
+            // Reject IL->US false switches where Hebrew letter `ף` maps to trailing `;`
+            // onto a poor-LM English token (e.g. `אךף` -> `tl;`).
+            if current_layout == Layout::Il
+                && layout == Layout::Us
+                && eval_current_text.ends_with('ף')
+                && cand.text.ends_with(';')
+            {
+                let lm_gain = cand.lm_score - eff_cur.lm_score;
+                if cand.lm_score < -3.50 || lm_gain < 1.0 {
+                    continue;
+                }
+            }
+
+            // Guard 3-char rare targets (e.g. Hebrew typo "אםז" -> Latin "toz" z=1.61, "זןה" -> "ziv" z=1.98).
+            // Only vowel-less acronyms (`sql`, etc.) may bypass this 3-char Zipf floor.
+            let has_en_vowel = tgt_core
+                .bytes()
+                .any(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'));
+            if tgt_core_len == 3
+                && !slash_prefix
+                && !(il_to_us_acronym && !has_en_vowel)
+                && cand.zipf > 0.0
+                && cand.zipf < 2.0
+            {
                 continue;
             }
 
             // Never switch layout when `from_text` is a close 1-edit typo of a very common word
-            // in `current_layout` (e.g. 'btho' -> 'both', 'hteh' -> 'the') and target isn't much stronger.
-            if current_layout == Layout::Us && layout == Layout::Il && cand.zipf < 4.8 && tgt_core_len >= 4 {
-                let cur_low = cur_core.to_lowercase();
-                let aligned = self.typo_engine(current_layout).retrieve_and_align(&cur_low, 4);
-                if let Some((_, best_z, best_al)) = aligned.first() {
-                    if best_al.dl_ops == 1
-                        && best_al.cost <= 0.85
-                        && *best_z >= 4.5
-                        && *best_z >= cand.zipf + 0.8
-                    {
-                        continue;
+            // in `current_layout` (e.g. 'btho' -> 'both', 'hteh' -> 'the', or in English context
+            // 'fpr' -> 'for', 'rhe' -> 'the', 'yuo' -> 'you') and target isn't much stronger.
+            if current_layout == Layout::Us && layout == Layout::Il {
+                let check_4plus = cand.zipf < 4.8 && tgt_core_len >= 4;
+                let check_3ctx = context_words >= 1 && cand.zipf < 5.2 && tgt_core_len == 3;
+                if check_4plus || check_3ctx {
+                    let cur_low = cur_core.to_lowercase();
+                    let aligned = self.typo_engine(current_layout).retrieve_and_align(&cur_low, 4);
+                    if let Some((_, best_z, best_al)) = aligned.first() {
+                        let is_4plus_typo = check_4plus
+                            && best_al.dl_ops == 1
+                            && best_al.cost <= 0.85
+                            && *best_z >= 4.5
+                            && *best_z >= cand.zipf + 0.8;
+                        let is_3ctx_typo = check_3ctx
+                            && best_al.dl_ops == 1
+                            && best_al.cost <= 0.58
+                            && *best_z >= 6.0
+                            && *best_z >= cand.zipf + 1.2;
+                        if is_4plus_typo || is_3ctx_typo {
+                            continue;
+                        }
                     }
                 }
             }
@@ -1082,14 +1174,15 @@ impl LanguageDetector {
             }
 
             // Protect short (<=4 char) US tokens whose Hebrew rendering is weakly/moderately attested
-            // (e.g. 'xpro' -> 'ספרם' z=3.13, 'hteh', 'btho').
-            if current_layout == Layout::Us
-                && layout == Layout::Il
-                && !peeled_prefix
-                && tgt_core_len <= 4
-                && cand.zipf < 4.5
-            {
-                required_margin = required_margin.max(4.2);
+            // (e.g. 'xpro' -> 'ספרם' z=3.13, 'hteh', 'btho') and 3-char attested US tokens mid-English
+            // sentence (e.g. 'cvo' z=1.9 -> 'בהם' z=5.7).
+            if current_layout == Layout::Us && layout == Layout::Il && !peeled_prefix {
+                if tgt_core_len <= 4 && cand.zipf < 4.5 {
+                    required_margin = required_margin.max(4.2);
+                }
+                if effective_ctx >= 1 && tgt_core_len == 3 && eff_cur.zipf >= 1.5 && cand.zipf < 6.0 {
+                    required_margin = required_margin.max(5.2);
+                }
             }
 
             // OOV target guard
@@ -1130,11 +1223,17 @@ impl LanguageDetector {
             };
             let cur_vars = collapse_elongated_variants(&cur_low);
             let cur_wf = self.wf(current_layout);
+            let skip_us_to_il =
+                current_layout == Layout::Us && has_leading_run_en_word(&self.wf_en, &cur_low);
             if !cur_vars.is_empty() && !cur_vars.iter().any(|v| cur_wf.zipf(v) >= 2.0) {
                 let mut best_el: Option<(f32, &CandidateScore, String, f32)> = None;
                 for cand in &scores {
                     let layout = cand.layout;
                     if layout == current_layout || cand.text == eval_current_text {
+                        continue;
+                    }
+                    let is_us_to_il = current_layout == Layout::Us && layout == Layout::Il;
+                    if is_us_to_il && skip_us_to_il {
                         continue;
                     }
                     if slash_prefix && render_keystrokes(&keys[..1], layout) != "/" {
@@ -1162,8 +1261,13 @@ impl LanguageDetector {
                     let mut top_z = 0.0f32;
                     let mut top_lm = -99.0f32;
                     for v in &tgt_vars {
+                        let v_len = v.chars().count();
+                        if is_us_to_il && context_words >= 1 && v_len < 4 {
+                            continue;
+                        }
+                        let min_vz = if v_len == 3 { 5.0 } else { 3.8 };
                         let vz = tgt_wf.zipf(v);
-                        if vz >= 3.8 && vz > top_z {
+                        if vz >= min_vz && vz > top_z {
                             let vlm = tgt_lm.mean_log_prob(v);
                             if vlm >= -3.10 {
                                 top_v = v.clone();

@@ -74,7 +74,23 @@ fn cmd_test(args: &[String]) -> ExitCode {
             println!("  {word:?} [{}] -> (unmappable chars)", layout.as_str());
             continue;
         };
-        if let Some(dec) = det.detect(&keys, layout, &layouts) {
+        let ctx_words = prev_words
+            .iter()
+            .rev()
+            .take_while(|w| {
+                let core = retype::detector_switch::strip_outer_punct(w, layout);
+                !core.is_empty()
+                    && match layout {
+                        Layout::Us => core
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic() || c == '\''),
+                        Layout::Il => core
+                            .chars()
+                            .all(|c| ('\u{05d0}'..='\u{05ea}').contains(&c) || c == '"'),
+                    }
+            })
+            .count();
+        if let Some(dec) = det.detect_switch(&keys, layout, &layouts, ctx_words) {
             println!(
                 "  {word:?} [{} -> {}] -> {:?} ({})",
                 dec.from_layout.as_str(),
@@ -187,8 +203,10 @@ fn cmd_status() -> ExitCode {
     }
     println!("Model:        {}", resp["model"].as_str().unwrap_or("?"));
     println!("This session: {}", resp["switch_count"]);
-    println!("All-time:     {} ({} typos, {} layout switches)",
-        resp["correction_count"], resp["typo_count"], resp["layout_count"]);
+    println!(
+        "All-time:     {} ({} typos, {} layout switches)",
+        resp["correction_count"], resp["typo_count"], resp["layout_count"]
+    );
     ExitCode::SUCCESS
 }
 
@@ -326,7 +344,10 @@ fn main() -> ExitCode {
             }
             let _ = cfg.save();
             let _ = send_ipc(&command);
-            println!("Hebrew/English switching: {}", if cfg.layout_switching { "ON" } else { "OFF" });
+            println!(
+                "Hebrew/English switching: {}",
+                if cfg.layout_switching { "ON" } else { "OFF" }
+            );
             ExitCode::SUCCESS
         }
         "typos" if args.len() >= 2 => {

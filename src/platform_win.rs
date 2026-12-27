@@ -119,13 +119,32 @@ pub struct HookState {
     held: Vec<RawKey>,
     /// Taken from `held` and being re-sent, so possibly not in the app yet.
     replaying: Vec<RawKey>,
+    /// Keys with an unmatched key-down already in `queue` when `begin_hold` started:
+    /// `replace_batch` will re-send their key-down, so their key-up must wait until after.
+    pending_downs: Vec<u16>,
     hold_until: Option<Instant>,
+    /// Bitmask of currently held non-shift modifiers (Ctrl/Alt/Meta).
+    held_non_shift_mods: u8,
+    /// Mirrors `RetypeDaemon::enabled`: when paused, never withhold Enter.
+    enabled: bool,
     /// The last key typed was part of a word.
     word_open: bool,
     /// The Enter that ended a word is being kept from the app: an app that sends on Enter
     /// would otherwise send the word before it could be corrected. The daemon already has
     /// the event, so the re-sent key isn't queued again.
     enter_withheld: bool,
+}
+
+fn non_shift_mod_bit(code: u16) -> u8 {
+    match code {
+        KEY_LEFTCTRL => 1 << 0,
+        KEY_RIGHTCTRL => 1 << 1,
+        KEY_LEFTALT => 1 << 2,
+        KEY_RIGHTALT => 1 << 3,
+        KEY_LEFTMETA => 1 << 4,
+        KEY_RIGHTMETA => 1 << 5,
+        _ => 0,
+    }
 }
 
 impl HookState {
@@ -135,9 +154,19 @@ impl HookState {
             queue: VecDeque::with_capacity(128),
             held: Vec::with_capacity(128),
             replaying: Vec::with_capacity(128),
+            pending_downs: Vec::with_capacity(16),
             hold_until: None,
+            held_non_shift_mods: 0,
+            enabled: true,
             word_open: false,
             enter_withheld: false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.word_open = false;
         }
     }
 
@@ -149,7 +178,14 @@ impl HookState {
                 self.held.push(key);
                 return true;
             }
-            KeySource::Typing if key.vk == VK_RETURN && !key.up && self.word_open && self.held.is_empty() => {
+            KeySource::Typing
+                if self.enabled
+                    && key.vk == VK_RETURN
+                    && !key.up
+                    && self.word_open
+                    && self.held_non_shift_mods == 0
+                    && self.held.is_empty() =>
+            {
                 self.word_open = false;
                 self.enter_withheld = true;
                 self.hold_until = Some(now + MAX_HOLD);
@@ -164,7 +200,15 @@ impl HookState {
             _ => {}
         }
         if let Some(code) = vk_to_evdev(key.vk) {
-            if !key.up && !is_shift_key(code) && !is_non_shift_modifier(code) {
+            let mod_bit = non_shift_mod_bit(code);
+            if mod_bit != 0 {
+                if key.up {
+                    self.held_non_shift_mods &= !mod_bit;
+                } else {
+                    self.held_non_shift_mods |= mod_bit;
+                    self.word_open = false;
+                }
+            } else if !key.up && !is_shift_key(code) {
                 self.word_open = is_printable_key(code);
             }
             self.queue.push_back(WinKeyEvent { code, value: i32::from(!key.up) });
@@ -184,17 +228,35 @@ impl HookState {
         withheld
     }
 
+    /// True while a withheld Enter is still sitting in `queue` waiting for the daemon to pop it.
+    /// An earlier edit's `end_hold` must leave it withheld until the daemon reaches it.
+    pub fn enter_still_queued(&self) -> bool {
+        self.enter_withheld && self.queue.iter().any(|ev| ev.code == KEY_ENTER && ev.value == 1)
+    }
+
+    /// Called by `end_hold`: returns `false` if a queued withheld Enter still owns the hold.
+    pub fn should_release_hold(&mut self) -> bool {
+        if self.enter_still_queued() {
+            self.pending_downs.clear();
+            return false;
+        }
+        true
+    }
+
     fn must_wait(&self, key: RawKey, now: Instant) -> bool {
         if !key.up {
             return self.is_holding(now);
         }
-        // A key-up follows its key-down: passed through if the app got the key-down, held if
-        // that is still waiting (even past the time limit, or the key would stick).
+        // A key-up follows its key-down: passed through if the app got the key-down (and
+        // `replace_batch` won't re-send it), held if the key-down is still waiting or in
+        // `pending_downs` (otherwise the replayed key-down would leave the key stuck).
         // Shift is always held, because the correction lifts and restores a held Shift and
         // the letters waiting behind it still need it.
         let last = self.replaying.iter().chain(&self.held).rev().find(|k| k.vk == key.vk);
         last.is_some_and(|k| !k.up)
-            || (self.is_holding(now) && matches!(key.vk, VK_LSHIFT | VK_RSHIFT))
+            || (self.is_holding(now)
+                && (matches!(key.vk, VK_LSHIFT | VK_RSHIFT)
+                    || self.pending_downs.contains(&key.vk)))
     }
 
     pub fn is_holding(&self, now: Instant) -> bool {
@@ -204,6 +266,18 @@ impl HookState {
     /// Start holding. Returns the keys the app already has but the daemon hasn't processed.
     pub fn begin_hold(&mut self, now: Instant) -> Vec<WinKeyEvent> {
         self.hold_until = Some(now + MAX_HOLD);
+        self.pending_downs.clear();
+        for ev in &self.queue {
+            if let Some(vk) = evdev_to_vk(ev.code) {
+                if ev.value == 1 {
+                    if !self.pending_downs.contains(&vk) {
+                        self.pending_downs.push(vk);
+                    }
+                } else {
+                    self.pending_downs.retain(|&v| v != vk);
+                }
+            }
+        }
         self.queue.iter().copied().collect()
     }
 
@@ -214,6 +288,7 @@ impl HookState {
         std::mem::swap(&mut self.held, &mut self.replaying);
         if self.replaying.is_empty() {
             self.hold_until = None;
+            self.pending_downs.clear();
         }
         &self.replaying
     }
@@ -728,17 +803,27 @@ mod imp {
 
         /// Re-send held keys and end the hold. `SendInput` calls the hook before it returns,
         /// so the state lock must not be held across it.
-        fn replay_held(&self) {
-            let Ok(_replay) = self.replay.try_lock() else {
-                return;
+        fn replay_held(&self, blocking: bool, only_if_expired: bool) {
+            let _replay = if blocking {
+                self.replay.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                match self.replay.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                }
             };
             loop {
-                let inputs: Vec<INPUT> = self
-                    .state()
-                    .next_replay()
-                    .iter()
-                    .map(|&key| key_input(key, REPLAYED_KEY))
-                    .collect();
+                let inputs: Vec<INPUT> = {
+                    let mut state = self.state();
+                    if only_if_expired && state.is_holding(Instant::now()) {
+                        return;
+                    }
+                    state
+                        .next_replay()
+                        .iter()
+                        .map(|&key| key_input(key, REPLAYED_KEY))
+                        .collect()
+                };
                 if inputs.is_empty() {
                     return;
                 }
@@ -886,12 +971,26 @@ mod imp {
                             }
                             if msg.message == WM_TIMER {
                                 KillTimer(ptr::null_mut(), msg.w_param);
-                                let expired = {
+                                let now = Instant::now();
+                                let (expired, remaining) = {
                                     let state = shared_bg.state();
-                                    state.hold_until.is_some() && !state.is_holding(Instant::now())
+                                    match state.hold_until {
+                                        Some(until) if now >= until => (true, None),
+                                        Some(until) if !state.held.is_empty() => {
+                                            (false, Some(until.saturating_duration_since(now)))
+                                        }
+                                        _ => (false, None),
+                                    }
                                 };
                                 if expired {
-                                    shared_bg.replay_held();
+                                    shared_bg.replay_held(false, true);
+                                } else if let Some(left) = remaining {
+                                    SetTimer(
+                                        ptr::null_mut(),
+                                        0,
+                                        left.as_millis() as UINT + 20,
+                                        ptr::null(),
+                                    );
                                 }
                                 continue;
                             }
@@ -1006,9 +1105,22 @@ mod imp {
             self.shared.state().queue.drain(..count);
         }
 
-        /// Re-send the held keys and let typing through again.
+        pub fn set_enabled(&mut self, enabled: bool) {
+            self.shared.state().set_enabled(enabled);
+        }
+
+        /// Re-send the held keys and let typing through again, unless a queued withheld Enter
+        /// still owns the hold.
         pub fn end_hold(&mut self) {
-            self.shared.replay_held();
+            if !self.shared.state().should_release_hold() {
+                return;
+            }
+            self.shared.replay_held(true, false);
+        }
+
+        /// Release a withheld Enter after the daemon finishes handling it.
+        pub fn release_trigger(&mut self) {
+            self.shared.replay_held(true, false);
         }
 
         pub fn close(&mut self) {
@@ -1172,7 +1284,11 @@ mod imp {
 
         pub fn discard(&mut self, _count: usize) {}
 
+        pub fn set_enabled(&mut self, _enabled: bool) {}
+
         pub fn end_hold(&mut self) {}
+
+        pub fn release_trigger(&mut self) {}
 
         pub fn trigger_withheld(&mut self) -> bool {
             false
@@ -1325,14 +1441,16 @@ mod tests {
     fn hold_swallows_new_keys_and_replays_them_in_order() {
         let (mut hook, now) = (HookState::new(), Instant::now());
         hook.on_key(down(A), KeySource::Typing, now);
-        assert_eq!(hook.begin_hold(now), [WinKeyEvent { code: KEY_A, value: 1 }]);
+        // Daemon already consumed A's key-down, so `replace_batch` will not re-send it.
+        assert_eq!(hook.queue.pop_front(), Some(WinKeyEvent { code: KEY_A, value: 1 }));
+        assert!(hook.begin_hold(now).is_empty());
 
         // The app has A's key-down, so it gets the key-up too.
         assert!(!hook.on_key(up(A), KeySource::Typing, now));
         // Keys the daemon doesn't know (F5) must keep their place as well.
         let typed = [down(B), up(B), down(0x74), up(0x74), down(A)];
         assert!(typed.iter().all(|&k| hook.on_key(k, KeySource::Typing, now)));
-        assert_eq!(hook.queue.len(), 2);
+        assert_eq!(hook.queue.len(), 1);
         assert_eq!(hook.next_replay(), typed);
 
         // Until the re-send is over, more typing (and A's key-up) waits its turn.
@@ -1342,6 +1460,62 @@ mod tests {
         assert!(hook.next_replay().is_empty());
         assert!(!hook.is_holding(now));
         assert!(!hook.on_key(down(A), KeySource::Typing, now));
+    }
+
+    #[test]
+    fn pending_key_release_waits_behind_replayed_key_down() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.on_key(down(A), KeySource::Typing, now);
+        // A's key-down is still in `pending` so `replace_batch` will re-send it.
+        assert_eq!(hook.begin_hold(now), [WinKeyEvent { code: KEY_A, value: 1 }]);
+        // Releasing A during the hold must wait until after the re-sent key-down,
+        // otherwise Windows would be left with A stuck down.
+        assert!(hook.on_key(up(A), KeySource::Typing, now));
+        assert_eq!(hook.next_replay(), [up(A)]);
+        assert!(hook.next_replay().is_empty());
+        assert!(!hook.is_holding(now));
+    }
+
+    #[test]
+    fn modified_enter_and_paused_mode_are_not_withheld() {
+        const VK_LCONTROL: u16 = 0xA2;
+        const VK_LMENU: u16 = 0xA4;
+        let now = Instant::now();
+
+        for mod_vk in [VK_LCONTROL, VK_LMENU] {
+            let mut hook = HookState::new();
+            assert!(!hook.on_key(down(A), KeySource::Typing, now));
+            assert!(!hook.on_key(up(A), KeySource::Typing, now));
+            assert!(!hook.on_key(down(mod_vk), KeySource::Typing, now));
+            assert!(!hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+            assert!(!hook.on_key(up(mod_vk), KeySource::Typing, now));
+            assert!(!hook.trigger_withheld(now));
+            assert!(!hook.is_holding(now));
+        }
+
+        // Paused daemon must not withhold Enter or inject synthetic keys.
+        let mut hook = HookState::new();
+        hook.set_enabled(false);
+        assert!(!hook.on_key(down(A), KeySource::Typing, now));
+        assert!(!hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+        assert!(!hook.trigger_withheld(now));
+    }
+
+    #[test]
+    fn earlier_hold_end_keeps_queued_withheld_enter() {
+        let (mut hook, now) = (HookState::new(), Instant::now());
+        hook.on_key(down(A), KeySource::Typing, now);
+        assert!(hook.on_key(down(VK_RETURN), KeySource::Typing, now));
+        // Daemon pops A and starts a hold while Enter is still queued behind it.
+        assert_eq!(hook.queue.pop_front(), Some(WinKeyEvent { code: KEY_A, value: 1 }));
+        assert_eq!(hook.begin_hold(now), [WinKeyEvent { code: KEY_ENTER, value: 1 }]);
+        assert!(!hook.should_release_hold());
+        assert!(hook.trigger_withheld(now));
+
+        // Once the daemon pops Enter, ending the hold releases it.
+        assert_eq!(hook.queue.pop_front(), Some(WinKeyEvent { code: KEY_ENTER, value: 1 }));
+        assert!(hook.should_release_hold());
+        assert_eq!(hook.next_replay(), [down(VK_RETURN)]);
     }
 
     #[test]

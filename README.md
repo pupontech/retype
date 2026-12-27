@@ -47,7 +47,15 @@ See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-f
 
 ## Install
 
-### Download a prebuilt release (no build tools required)
+### Linux (one-line install, no build tools required)
+
+```bash
+curl -fsSL https://retype.uriv.me/install.sh | sh
+```
+
+Downloads the latest prebuilt `x86_64` binary and models to `~/.local/share/retype`, symlinks `~/.local/bin/retype`, adds the `70-retype.rules` udev rule (no logout needed, daemon runs unprivileged), and enables + starts `retype.service`.
+
+### Download a prebuilt release (macOS & Windows)
 
 Grab the latest native binary from **[GitHub Releases](https://github.com/uriva/retype/releases)**:
 
@@ -55,7 +63,7 @@ Grab the latest native binary from **[GitHub Releases](https://github.com/uriva/
   - **First-time opening (unsigned early release):** If macOS blocks the binary, open **System Settings → Privacy & Security** and click **Allow Anyway** (or run `xattr -cr ./retype`), then enable **Accessibility** permission when prompted. If you use Hebrew layout switching, make sure your Hebrew input source is standard **Hebrew** or **Hebrew - PC** (not Hebrew - QWERTY).
 - **Windows (64-bit):** Download `Retype-<version>-windows-x64.zip`, extract it, and run `retype.exe run` (no administrator password required).
   - **First-time opening (unsigned early release):** If Windows SmartScreen says **"Windows protected your PC"**, click **More info** → **Run anyway**.
-- **Linux (x86_64):** Download `retype-<version>-linux-x86_64.tar.gz`, extract it, and run `./retype run`.
+- **Linux (x86_64 manual archive):** Also available as `retype-<version>-linux-x86_64.tar.gz` on GitHub Releases if you prefer manual extraction.
 
 ### From source (requires Rust / Cargo)
 
@@ -99,9 +107,9 @@ The dashboard shows the current keyboard layout, status, session count and lifet
 
 ### Linux
 ```bash
-retype update
+curl -fsSL https://retype.uriv.me/install.sh | sh
 ```
-Pulls the latest commits via `git pull --ff-only`, rebuilds the release binary, and automatically restarts `retype.service`. Run `retype update --check` to preview available updates without applying them.
+Re-running the installer upgrades the prebuilt binary and models in place and restarts `retype.service`. If you installed from source, run `retype update` instead (pulls via `git pull --ff-only`, rebuilds, and restarts `retype.service`).
 
 ### macOS
 ```bash
@@ -149,11 +157,10 @@ Offline training and export scripts live in `scripts/`. To add another keyboard 
 
 ### Linux
 ```bash
-cd retype
-./uninstall.sh          # stops service, removes systemd unit, CLI symlink, and udev rule
-./uninstall.sh --purge  # also removes ~/.config/retype
+curl -fsSL https://retype.uriv.me/install.sh | sh -s -- --uninstall          # stops service, removes binary, models, systemd unit, and udev rule
+curl -fsSL https://retype.uriv.me/install.sh | sh -s -- --uninstall --purge  # also removes ~/.config/retype
 ```
-Then optionally `rm -rf retype` to remove the cloned repo.
+If you installed from a cloned repo, you can also run `./uninstall.sh` (or `./uninstall.sh --purge`) inside the repo and delete the cloned folder.
 
 ### macOS
 ```bash
