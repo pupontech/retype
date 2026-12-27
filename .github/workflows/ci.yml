@@ -21,6 +21,8 @@ jobs:
           ./target/release/retype test "akuo ,usv/ teh characteristcs user_id"
 
   macos:
+    # Skipped on this fork: releases are Windows-only and macOS runners rarely get assigned.
+    if: github.repository == 'uriva/retype'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
