@@ -26,7 +26,7 @@ fn print_help() {
          \x20 retype typos on|off        Enable or disable minor typo fixes\n\
          \x20 retype updates on|off      Enable or disable periodic update checks\n\
          \x20 retype reports             List saved local issue reports\n\
-         \x20 retype update              Pull latest from GitHub, rebuild, and restart\n\
+         \x20 retype update              Update retype to the latest version and restart\n\
          \x20 retype ignore <words...>   Never auto-switch or typo-fix given word(s)\n\
          \x20 retype start|stop|restart  Control systemd user service (Linux)\n\
          \x20 retype logs                Follow systemd user service logs (Linux)\n\
@@ -208,14 +208,90 @@ fn cmd_status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(target_os = "linux")]
+fn cmd_update_linux_release() -> ExitCode {
+    use std::io::Write;
+    use std::process::Stdio;
+    use retype::update_check::fetch_latest_version;
+
+    const INSTALLER_URL: &str = "https://retype.uriv.me/install.sh";
+
+    let check = fetch_latest_version(None, 5.0, Some(VERSION));
+    if check.ok && !check.update_available {
+        println!("retype {VERSION} is already up to date.");
+        return ExitCode::SUCCESS;
+    }
+    if check.ok && !check.latest_version.is_empty() {
+        println!("Updating retype v{VERSION} -> v{}...", check.latest_version);
+    }
+
+    let script = match Command::new("curl").args(["-fsSL", INSTALLER_URL]).output() {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => out.stdout,
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("Failed to download installer from {INSTALLER_URL}: {}", err.trim());
+            eprintln!("Download manually from {DEFAULT_DOWNLOAD_URL}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("Could not run curl ({err}). Download manually from {DEFAULT_DOWNLOAD_URL}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut sh = Command::new("sh");
+    sh.arg("-s");
+    if check.ok && !check.latest_version.is_empty() {
+        sh.args(["--", "--version", &check.latest_version]);
+    }
+    if env::var_os("RETYPE_INSTALL_DIR").is_none() {
+        if let Ok(exe) = env::current_exe().and_then(std::fs::canonicalize) {
+            if let Some(dir) = exe.parent() {
+                if dir.join("models").is_dir() {
+                    sh.env("RETYPE_INSTALL_DIR", dir);
+                }
+            }
+        }
+    }
+    sh.stdin(Stdio::piped());
+
+    let mut child = match sh.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Could not start installer ({err}). Download manually from {DEFAULT_DOWNLOAD_URL}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(&script) {
+            eprintln!("Failed to feed installer script: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match child.wait() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        _ => {
+            eprintln!("Installer failed. Download manually from {DEFAULT_DOWNLOAD_URL}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_update() -> ExitCode {
     let repo = env::current_exe()
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| p.ancestors().find(|a| a.join(".git").exists()).map(|a| a.to_path_buf()));
     let Some(repo_dir) = repo else {
-        eprintln!("Download the latest installer from {DEFAULT_DOWNLOAD_URL}");
-        return ExitCode::FAILURE;
+        #[cfg(target_os = "linux")]
+        {
+            return cmd_update_linux_release();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("Download the latest installer from {DEFAULT_DOWNLOAD_URL}");
+            return ExitCode::FAILURE;
+        }
     };
     let pull = Command::new("git")
         .args(["-C", &repo_dir.to_string_lossy(), "pull", "--ff-only"])

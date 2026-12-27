@@ -158,6 +158,7 @@ fn recent_report_typos_fix_cleanly_without_false_positives() {
         (Layout::Us, "proceedue", "procedure"),
         (Layout::Us, "ediatable", "editable"),
         (Layout::Us, "interruptsion", "interruption"),
+        (Layout::Us, "retpye", "retype"),
     ] {
         let keys = string_to_keystrokes(input, layout).unwrap();
         let fix = detector.suggest_minor_typo(&keys, layout, &[]);

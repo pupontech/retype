@@ -1707,19 +1707,24 @@ fn suggest_minor_typo_inner(
     }
 
     // Productive OOV morphological 1-edit swap/repeat fix (e.g. `uncacehd` -> `uncached`,
-    // `unmreged` -> `unmerged`) when the target is an attested prefix+stem or stem+suffix form
-    // absent from wordfreq and no attested 1-edit rival competes.
+    // `unmreged` -> `unmerged`, `retpye` -> `retype`) when the target is an attested prefix+stem
+    // or stem+suffix form absent from wordfreq and no attested 1-edit rival competes.
     if layout == Layout::Us
         && !is_title
         && cur_z == 0.0
-        && clen >= 7
+        && clen >= 6
         && !is_morph
         && !is_strong_compound
         && split_z < 3.0
         && !cands_rs.is_empty()
     {
         let cur_lm = *cur_lm_cache.get_or_insert_with(|| lm.mean_log_prob(&lower));
-        if cur_lm <= -2.75 {
+        let (max_cur_lm, min_best_lm, min_dlm) = if clen == 6 {
+            (-3.20, -2.65, 1.05)
+        } else {
+            (-2.75, -2.40, 0.75)
+        };
+        if cur_lm <= max_cur_lm {
             let has_attested_dl1 = cands_rep
                 .iter()
                 .chain(cands_swap.iter())
@@ -1731,7 +1736,7 @@ fn suggest_minor_typo_inner(
                 let mut morph_cands: Vec<&String> = cands_rs
                     .iter()
                     .filter(|c| {
-                        wf.zipf(c) == 0.0
+                        wf.zipf(c) < 2.5
                             && c.starts_with(chars[0])
                             && !det.ignore_words.contains(c.as_str())
                             && is_valid_morph_form(c, Layout::Us, w2z, true)
@@ -1741,7 +1746,7 @@ fn suggest_minor_typo_inner(
                     let best = morph_cands.remove(0);
                     let best_lm = lm.mean_log_prob(best);
                     let dlm = best_lm - cur_lm;
-                    if best_lm >= -2.40 && dlm >= 0.75 {
+                    if best_lm >= min_best_lm && dlm >= min_dlm {
                         let kind = if cands_rep.contains(best) {
                             "repeat"
                         } else {
