@@ -609,6 +609,17 @@ mod linux_tray {
             self.ctrl.handle_menu_action(ID_TOGGLE_ENABLED);
         }
 
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            eprintln!(
+                "[INFO] Taskbar tray host offline ({reason:?}); waiting for StatusNotifierWatcher"
+            );
+            true
+        }
+
+        fn watcher_online(&self) {
+            eprintln!("[INFO] Taskbar tray icon connected");
+        }
+
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
             let st = (self.ctrl.get_state)();
@@ -776,13 +787,19 @@ mod linux_tray {
                 shake_frame: 0,
             };
             use ksni::blocking::TrayMethods;
-            match tray.spawn() {
+            // Start even if org.kde.StatusNotifierWatcher isn't on D-Bus yet (e.g., at login
+            // before GNOME Shell's AppIndicators extension finishes loading); ksni listens for
+            // NameOwnerChanged and registers automatically once the tray host comes online.
+            match tray.assume_sni_available(true).spawn() {
                 Ok(handle) => {
                     self.ksni_handle = Some(handle);
                     self.started = true;
                     true
                 }
-                Err(_) => false,
+                Err(e) => {
+                    eprintln!("[WARN] Taskbar tray icon unavailable: {e}");
+                    false
+                }
             }
         }
 
