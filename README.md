@@ -1,5 +1,10 @@
 # retype
 
+[![CI](https://github.com/pupontech/retype/actions/workflows/ci.yml/badge.svg)](https://github.com/pupontech/retype/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/pupontech/retype)](https://github.com/pupontech/retype/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platforms: Linux · macOS · Windows](https://img.shields.io/badge/Platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-informational)
+
 100% local desktop autocorrect and automatic keyboard language switching.
 
 **Original project:** [uriva/retype](https://github.com/uriva/retype) ([live demo](https://retype.uriv.me)) · **Privacy & trust:** [SECURITY.md](SECURITY.md)
@@ -23,7 +28,7 @@ See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-f
 
 - **Native Rust, sub-millisecond inference (<1 ms worst-case):**
   - Single ~3 MB static-style binary with zero runtime dependencies. Pre-warms both English and Hebrew `SkipBigramIndex` tables at startup (~260 ms) so there are no mid-typing stalls or GC pauses.
-  - Runs pre-trained **Character-level GRU Language Models** (`models/char_lm_{en,he}.npz`), **Physical Keyboard-Aware `TypoMLP`** (`models/typo_mlp_{en,he}.npz`), and **Bilingual BPE `ContextGRU-LM`** (`models/ctx_lm_{en,he}.npz`, ~2.7 MB total), paired with compressed `wordfreq` Zipf tables (`models/wordfreq_{en,he}.bin.gz`).
+  - Runs pre-trained **Character-level GRU Language Models** (`models/char_lm_{en,he}.npz`), **Physical Keyboard-Aware `TypoMLP`** (`models/typo_mlp_{en,he}.npz`), and **Bilingual BPE `ContextGRU-LM`** (`models/ctx_lm_{en,he}.npz`), paired with compressed `wordfreq` Zipf tables (`models/wordfreq_{en,he}.bin.gz`, ~7.2 MB total).
   - Naturally learns slang, capitalization, layout-specific punctuation (`,`↔`ת`, `.`↔`ץ`, `/`↔`.`, `'`↔`,`, `q`↔`/`, `w`↔`'`), Hebrew final-letter distributions, and typos/OOV names.
 - **Live mid-word, bilingual & `@mention` switching:**
   - Switches live mid-word before you even press Space (`כמובן`, `thanks`, `@grok`), intercepts `Enter` before chat apps send, and preserves Hebrew proclitic prefixes like `ש-worker` or `ב-github`.
@@ -94,40 +99,32 @@ The dashboard shows the current keyboard layout, status, session count and lifet
 
 ## Update
 
-### Linux
+Run `retype update --check` to see whether a newer release is out.
+
+### Windows zip
+Click the tray icon → **Check for Updates…**, or download the [latest release](https://github.com/pupontech/retype/releases/latest). Quit Retype from the tray and replace the folder with the new one.
+
+### Source builds
 ```bash
 retype update
 ```
-Pulls the latest commits (`git pull --ff-only`), rebuilds, and restarts `retype.service`.
-
-### macOS
-```bash
-retype update
-```
-Pulls the latest commits and rebuilds. If `retype run` is currently running, restart it (`Ctrl+C` or menu bar → **Quit**, then `retype run`) to apply the update.
-
-### Windows
-If you downloaded the zip, quit Retype from the tray and replace the folder with the one from the [latest release](https://github.com/pupontech/retype/releases/latest).
-
-If you built from source:
-```powershell
-cd retype
-.\target\release\retype.exe update
-```
-Pulls the latest commits and rebuilds; restart your running `retype.exe run` process (`Ctrl+C` or system tray → **Quit**) to apply the update.
+Pulls the latest commits (`git pull --ff-only`) and rebuilds. On Linux it also restarts `retype.service`. On macOS and Windows, quit Retype and start it again to apply the update (on Windows, run `.\target\release\retype.exe update` from the cloned folder).
 
 ## CLI Commands
 
 ```bash
 retype ui                 # Dashboard, settings and recent corrections
 retype status             # Live daemon status, layout and counts
-retype toggle             # Pause or resume auto-switching
+retype toggle             # Pause or resume auto-switching (also `retype pause` / `retype resume`)
 retype switching on|off   # Turn Hebrew/English layout switching on or off without affecting typo fixes
 retype typos off|on       # Opt out of (or re-enable) minor single-char typo fixes
 retype hotkey list        # List keyboard-only toggle key options (or set e.g. `retype hotkey double_lshift`)
 retype ignore <word>      # Never auto-switch or typo-fix a specific word
 retype test "akuo ,usv/"  # Dry-run test model scores offline
-retype update             # Pull the latest version from GitHub (use --check to preview; auto-restarts on Linux)
+retype bench              # Benchmark startup, detection, and typo latency
+retype reports            # List saved local issue reports
+retype reporting off|on   # Keep issue reports 100% local-only (or re-enable private upload)
+retype update --check     # Check for updates (`retype update` upgrades source builds)
 retype updates off|on     # Disable or re-enable periodic anonymous update notifications
 retype logs               # Follow systemd user service logs (Linux)
 retype restart            # Restart systemd user service (Linux)
@@ -156,14 +153,15 @@ cd retype
 Then delete the cloned `retype` folder.
 
 ### macOS
+Quit **Retype** from the menu bar, then:
 ```bash
 cd retype
 ./uninstall.sh --purge
 ```
-Optionally revoke Accessibility permission for your terminal in **System Settings → Privacy & Security → Accessibility**, and delete the cloned `retype` folder.
+Optionally revoke Accessibility permission in **System Settings → Privacy & Security → Accessibility**.
 
 ### Windows
-Stop `retype.exe run` (`Ctrl+C`) and delete the extracted/cloned `retype` folder (plus `%USERPROFILE%\.config\retype` if present).
+Quit Retype from the system tray and delete the extracted/cloned folder (plus `%APPDATA%\retype` if you want to remove config).
 
 ## Landing Page
 

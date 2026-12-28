@@ -43,6 +43,35 @@ pub fn en_lower_acronym_typo(word: &str) -> Option<&'static str> {
     }
 }
 
+/// Guard Latin-script European cognates that collide with English suffixes:
+/// - French/UK plural `-[bcdfgptv]res` vs US `-ers` (`membres` != `members`, `filtres` != `filters`, `monstres` != `monsters`)
+/// - Portuguese `-ivel`/`-avel` vs English `-ible`/`-able` (`possivel` != `possible`, `visivel` != `visible`, `compativel` != `compatible`)
+fn is_foreign_cognate_twin(typed: &str, cand: &str) -> bool {
+    if !typed.is_ascii() || !cand.is_ascii() {
+        return false;
+    }
+    let n = typed.len();
+    if n >= 6
+        && n == cand.len()
+        && typed.ends_with("res")
+        && cand.ends_with("ers")
+        && typed[..n - 3] == cand[..n - 3]
+        && matches!(
+            typed.as_bytes()[n - 4],
+            b'b' | b'c' | b'd' | b'f' | b'g' | b'p' | b't' | b'v'
+        )
+    {
+        return true;
+    }
+    if n >= 7
+        && ((typed.ends_with("ivel") && cand.ends_with("ible"))
+            || (typed.ends_with("avel") && cand.ends_with("able")))
+    {
+        return true;
+    }
+    false
+}
+
 /// Physical keyboard adjacency matching Python `_keys_adjacent` (Euclidean distance <= 1.25).
 #[inline]
 pub fn keys_adjacent(a: char, b: char, layout: Layout) -> bool {
@@ -330,14 +359,17 @@ fn is_valid_script(word: &str, layout: Layout) -> bool {
     }
 }
 
+#[inline]
+fn is_he_sofit(c: char) -> bool {
+    matches!(c, 'ך' | 'ם' | 'ן' | 'ף' | 'ץ')
+}
+
 fn has_illegal_hebrew_sofit(word: &str) -> bool {
     let chars: Vec<char> = word.chars().collect();
     if chars.len() < 2 {
         return false;
     }
-    chars[..chars.len() - 1]
-        .iter()
-        .any(|c| matches!(c, 'ך' | 'ם' | 'ן' | 'ף' | 'ץ'))
+    chars[..chars.len() - 1].iter().any(|&c| is_he_sofit(c))
 }
 
 fn has_trailing_non_sofit(word: &str) -> bool {
@@ -811,7 +843,9 @@ fn suggest_minor_typo_inner(
                 } else {
                     sub_core.to_string()
                 };
-                if det.wf(layout).zipf(&sub_low) >= 4.0 && sub.to_text != stem_raw {
+                if (det.wf(layout).zipf(&sub_low) >= 4.0 || sub.reason.contains("(morph,"))
+                    && sub.to_text != stem_raw
+                {
                     return Some(TypoDecision {
                         layout,
                         from_text: raw,
@@ -912,6 +946,38 @@ fn suggest_minor_typo_inner(
 
     let chars: Vec<char> = lower.chars().collect();
     let clen = chars.len();
+
+    // 2-char Hebrew word starting with an illegal non-final sofit (e.g. `םג` -> `גם`).
+    // Protect tokens whose US-layout rendering is a common English word (`ןכ`=`if`, `ןמ`=`in`,
+    // `ןד`=`is`, `ןג`=`id`, `םי`=`oh`, `םד`=`os`, `ןה`=`iv`) so layout-switch handles them.
+    if layout == Layout::Il && clen == 2 && is_he_sofit(chars[0]) && !is_he_sofit(chars[1]) {
+        let rev: String = [chars[1], chars[0]].into_iter().collect();
+        let rev_z = wf.zipf(&rev);
+        if rev_z >= 5.5 {
+            let us_core = if keys.len() == raw.chars().count() {
+                let lead_n = lead.chars().count();
+                render_keystrokes(&keys[lead_n..lead_n + clen], Layout::Us)
+            } else {
+                let us_raw = render_keystrokes(keys, Layout::Us);
+                strip_outer_punct(&us_raw, Layout::Us).to_string()
+            };
+            let us_lower = us_core.to_lowercase();
+            if det.wf(Layout::Us).zipf(&us_lower) < 4.2 {
+                return make_decision(
+                    layout,
+                    &raw,
+                    lead,
+                    core,
+                    trail,
+                    &rev,
+                    "swap",
+                    format!("typo:swap(he2-sofit, z:{:.1}->{rev_z:.1})", wf.zipf(&lower)),
+                );
+            }
+        }
+        return None;
+    }
+
     if !(3..=22).contains(&clen) {
         return None;
     }
@@ -1359,9 +1425,13 @@ fn suggest_minor_typo_inner(
         }
     }
 
-    let mut cands_rs: FxHashSet<String> = cands_rep.union(&cands_swap).cloned().collect();
-    // Filter out US/UK spelling twins from all candidate pools
-    cands_rs.retain(|c| !is_us_uk_spelling_twin(&lower, c));
+    // Filter out US/UK spelling twins and European cognate twins from swap/repeat candidates
+    cands_swap.retain(|c| !is_us_uk_spelling_twin(&lower, c) && !is_foreign_cognate_twin(&lower, c));
+    let cands_rs: FxHashSet<String> = cands_rep
+        .union(&cands_swap)
+        .filter(|c| !is_us_uk_spelling_twin(&lower, c) && !is_foreign_cognate_twin(&lower, c))
+        .cloned()
+        .collect();
 
     // Guard valid compounds (e.g. 'tailscale') when cur_z == 0.0 and split_z >= 4.4
     let is_strong_compound = cur_z == 0.0 && split_z >= 4.4;
@@ -1707,7 +1777,8 @@ fn suggest_minor_typo_inner(
     }
 
     // Productive OOV morphological 1-edit swap/repeat fix (e.g. `uncacehd` -> `uncached`,
-    // `unmreged` -> `unmerged`, `retpye` -> `retype`) when the target is an attested prefix+stem
+    // `unmreged` -> `unmerged`, `retpye` -> `retype`, and long-word length-diluted swaps
+    // like `sectinoality` -> `sectionality`) when the target is an attested prefix+stem
     // or stem+suffix form absent from wordfreq and no attested 1-edit rival competes.
     if layout == Layout::Us
         && !is_title
@@ -1724,7 +1795,8 @@ fn suggest_minor_typo_inner(
         } else {
             (-2.75, -2.40, 0.75)
         };
-        if cur_lm <= max_cur_lm {
+        let long_swap_eligible = clen >= 9 && cur_lm <= -2.05 && !cands_swap.is_empty();
+        if cur_lm <= max_cur_lm || long_swap_eligible {
             let has_attested_dl1 = cands_rep
                 .iter()
                 .chain(cands_swap.iter())
@@ -1733,35 +1805,68 @@ fn suggest_minor_typo_inner(
                 .any(|c| wf.zipf(c) >= 2.5);
             if !has_attested_dl1 {
                 let w2z = &engine.index.word_to_zipf;
-                let mut morph_cands: Vec<&String> = cands_rs
-                    .iter()
-                    .filter(|c| {
-                        wf.zipf(c) < 2.5
-                            && c.starts_with(chars[0])
-                            && !det.ignore_words.contains(c.as_str())
-                            && is_valid_morph_form(c, Layout::Us, w2z, true)
-                    })
-                    .collect();
-                if morph_cands.len() == 1 {
-                    let best = morph_cands.remove(0);
-                    let best_lm = lm.mean_log_prob(best);
-                    let dlm = best_lm - cur_lm;
-                    if best_lm >= min_best_lm && dlm >= min_dlm {
-                        let kind = if cands_rep.contains(best) {
-                            "repeat"
-                        } else {
-                            "swap"
-                        };
-                        return make_decision(
-                            layout,
-                            &raw,
-                            lead,
-                            core,
-                            trail,
-                            best,
-                            kind,
-                            format!("typo:{kind}(morph, Δlm:{dlm:+.2})"),
-                        );
+                if cur_lm <= max_cur_lm {
+                    let mut morph_cands: Vec<&String> = cands_rs
+                        .iter()
+                        .filter(|c| {
+                            wf.zipf(c) < 2.5
+                                && c.starts_with(chars[0])
+                                && !det.ignore_words.contains(c.as_str())
+                                && is_valid_morph_form(c, Layout::Us, w2z, true)
+                        })
+                        .collect();
+                    if morph_cands.len() == 1 {
+                        let best = morph_cands.remove(0);
+                        let best_lm = lm.mean_log_prob(best);
+                        let dlm = best_lm - cur_lm;
+                        if best_lm >= min_best_lm && dlm >= min_dlm {
+                            let kind = if cands_rep.contains(best) {
+                                "repeat"
+                            } else {
+                                "swap"
+                            };
+                            return make_decision(
+                                layout,
+                                &raw,
+                                lead,
+                                core,
+                                trail,
+                                best,
+                                kind,
+                                format!("typo:{kind}(morph, Δlm:{dlm:+.2})"),
+                            );
+                        }
+                    }
+                }
+                // Long-word length-dilution swap-only tier (excludes `cands_rep` to protect
+                // European double-letter names/words).
+                if long_swap_eligible {
+                    let mut morph_swap_cands: Vec<&String> = cands_swap
+                        .iter()
+                        .filter(|c| {
+                            wf.zipf(c) < 2.5
+                                && c.starts_with(chars[0])
+                                && c.ends_with(chars[clen - 1])
+                                && !det.ignore_words.contains(c.as_str())
+                                && is_valid_morph_form(c, Layout::Us, w2z, true)
+                        })
+                        .collect();
+                    if morph_swap_cands.len() == 1 {
+                        let best = morph_swap_cands.remove(0);
+                        let best_lm = lm.mean_log_prob(best);
+                        let dlm = best_lm - cur_lm;
+                        if best_lm >= -1.80 && dlm >= 0.60 {
+                            return make_decision(
+                                layout,
+                                &raw,
+                                lead,
+                                core,
+                                trail,
+                                best,
+                                "swap",
+                                format!("typo:swap(morph, Δlm:{dlm:+.2})"),
+                            );
+                        }
                     }
                 }
             }
@@ -2115,7 +2220,10 @@ fn suggest_minor_typo_inner(
     }
 
     if layout == Layout::Us && cur_z == 0.0 && !cands_ins.is_empty() && !is_strong_compound && !is_morph {
-        let min_z_ins: f32 = if clen >= 8 {
+        let allow_long_low_z = !is_title && clen >= 9 && split_z < 3.0;
+        let min_z_ins: f32 = if allow_long_low_z {
+            2.2
+        } else if clen >= 8 {
             2.9
         } else if clen == 7 {
             2.95
@@ -2142,16 +2250,33 @@ fn suggest_minor_typo_inner(
             min_dlm_ins,
             None,
         ) {
-            return make_decision(
-                layout,
-                &raw,
-                lead,
-                core,
-                trail,
-                &best,
-                "insert",
-                format!("typo:insert(z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
-            );
+            let low_z_ok = bz >= 2.9
+                || (best.ends_with(chars[clen - 1])
+                    && dlm >= 0.30
+                    && !det.ignore_words.contains(&best)
+                    && !has_dl1_rival(
+                        &chars,
+                        &lower,
+                        &best,
+                        2.5,
+                        &cands_rep,
+                        &cands_swap,
+                        &cands_omit,
+                        layout,
+                        wf,
+                    ));
+            if low_z_ok {
+                return make_decision(
+                    layout,
+                    &raw,
+                    lead,
+                    core,
+                    trail,
+                    &best,
+                    "insert",
+                    format!("typo:insert(z:0.0->{bz:.1}, Δlm:{dlm:+.2})"),
+                );
+            }
         }
 
         // 10+ char lowercase OOV English adjacent-key insertion (`prioroitized` -> `prioritized`)
@@ -2731,7 +2856,9 @@ fn suggest_minor_typo_inner(
     //           `beter` -> `better`, `characteristcs` -> `characteristics`)
     // -----------------------------------------------------------------------
     if let (Some(pred), Some(scorer)) = (engine.predict(&lower, cur_z, lm, 16), engine.scorer.as_ref()) {
-        if is_us_uk_spelling_twin(&lower, &pred.target) {
+        if is_us_uk_spelling_twin(&lower, &pred.target)
+            || is_foreign_cognate_twin(&lower, &pred.target)
+        {
             return None;
         }
         if is_morph && pred.prob < 0.985 {
@@ -2746,6 +2873,7 @@ fn suggest_minor_typo_inner(
         let tgt_lm = lm.mean_log_prob(&pred.target);
         let delta_lm = tgt_lm - cur_lm;
         let first_match = lower.chars().next() == pred.target.chars().next();
+        let last_match = lower.chars().last() == pred.target.chars().last();
         let strong_oov_1edit = cur_z == 0.0
             && first_match
             && pred.align.dl_ops == 1
@@ -2804,17 +2932,39 @@ fn suggest_minor_typo_inner(
             && !is_morph
             && split_z < 3.0
             && first_match
-            && pred.align.dl_ops == 2
-            && pred.target_zipf >= 4.0
-            && ((pred.align.cost <= 1.15
-                && pred.prob >= 0.82
-                && delta_lm >= 1.00
-                && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.45))
+            && ((pred.align.dl_ops == 2
+                && pred.target_zipf >= 4.0
+                && ((pred.align.cost <= 1.15
+                    && pred.prob >= 0.82
+                    && delta_lm >= 1.00
+                    && pred
+                        .runner_up_align
+                        .is_none_or(|r| r.cost >= pred.align.cost + 0.45))
+                    || (clen >= 9
+                        && pred.align.cost <= 1.35
+                        && pred.prob >= 0.95
+                        && delta_lm >= 0.75
+                        && pred
+                            .runner_up_align
+                            .is_none_or(|r| r.cost >= pred.align.cost + 0.70))))
                 || (clen >= 9
-                    && pred.align.cost <= 1.35
-                    && pred.prob >= 0.95
-                    && delta_lm >= 0.75
-                    && pred.runner_up_align.map_or(true, |r| r.cost >= pred.align.cost + 0.70)));
+                    && last_match
+                    && (pred.align.swap_xhand + pred.align.swap_shand + pred.align.rot3_cnt) >= 1
+                    && delta_lm >= 1.00
+                    && ((pred.align.dl_ops == 2
+                        && pred.align.cost <= 1.25
+                        && pred.prob >= 0.96
+                        && pred.target_zipf >= 3.0
+                        && pred
+                            .runner_up_align
+                            .is_none_or(|r| r.cost >= pred.align.cost + 0.50))
+                        || (pred.align.dl_ops == 3
+                            && pred.align.cost <= 1.80
+                            && pred.prob >= 0.985
+                            && pred.target_zipf >= 2.5
+                            && pred
+                                .runner_up_align
+                                .is_none_or(|r| r.cost >= pred.align.cost + 0.70)))));
         let strong_oov_swap_or_double = cur_z == 0.0
             && first_match
             && pred.align.cost <= 0.90
