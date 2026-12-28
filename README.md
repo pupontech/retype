@@ -20,7 +20,7 @@
 
 ## Security & Privacy
 
-`retype` is MIT open-source and **runs 100% offline during normal typing** (the only network actions are an anonymous once-per-24h read-only version check against this fork's latest GitHub release (`api.github.com/repos/pupontech/retype/releases/latest`), which you can disable anytime with `retype updates off`, an explicit `retype update`, or an explicit issue report when you press the report hotkey or run `retype report`). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Any explicit report snippet is checked offline for personal info before upload, stored **strictly privately in Cloudflare D1** for maintainer triage, and is **never posted to public GitHub issues** (run `retype reporting off` anytime to keep reports 100% local-only). You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
+`retype` is MIT open-source and **runs 100% offline during normal typing** (the only network actions are an anonymous once-per-24h read-only version check against this fork's latest GitHub release (`api.github.com/repos/pupontech/retype/releases/latest`), which you can disable anytime with `retype updates off`, an explicit `retype update`, or an issue report if you have set your own report server). Recent keystrokes stay strictly in a short in-memory ring buffer and are never written to disk unless you press the report hotkey. Issue reports stay on your computer: unlike the original project, this fork has no report server, so nothing is sent unless you set `report_endpoint` yourself. You can test the models completely offline before granting any OS permissions with `retype test "definately wroks teh akuo"`.
 
 See **[SECURITY.md](SECURITY.md)** for full details, including per-OS password-field behavior.
 
@@ -123,7 +123,7 @@ retype ignore <word>      # Never auto-switch or typo-fix a specific word
 retype test "akuo ,usv/"  # Dry-run test model scores offline
 retype bench              # Benchmark startup, detection, and typo latency
 retype reports            # List saved local issue reports
-retype reporting off|on   # Keep issue reports 100% local-only (or re-enable private upload)
+retype reporting off|on   # Block or allow sending reports to a report_endpoint you set
 retype update --check     # Check for updates (`retype update` upgrades source builds)
 retype updates off|on     # Disable or re-enable periodic anonymous update notifications
 retype logs               # Follow systemd user service logs (Linux)

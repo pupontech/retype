@@ -34,7 +34,7 @@ fn print_help() {
          \x20 retype switching on|off    Enable or disable Hebrew/English layout switching\n\
          \x20 retype typos on|off        Enable or disable minor typo fixes\n\
          \x20 retype updates on|off      Enable or disable periodic update checks\n\
-         \x20 retype reporting on|off    Enable or disable uploading PII-verified issue reports\n\
+         \x20 retype reporting on|off    Enable or disable sending issue reports to your report_endpoint\n\
          \x20 retype hotkey [list|<id>]  Show, list, or set the pause/resume toggle hotkey\n\
          \x20 retype reports             List saved local issue reports\n\
          \x20 retype update [--check]    Update retype (or check for updates without installing)\n\
@@ -90,6 +90,12 @@ fn cmd_bool_setting(cmd: &str, args: &[String], label: &str) -> ExitCode {
     let _ = cfg.save();
     let _ = send_ipc(&command);
     println!("{label}: {}", if enabled { "ON" } else { "OFF" });
+    if cmd == "reporting"
+        && enabled
+        && retype::reports::resolve_report_endpoint(&cfg.report_endpoint).is_empty()
+    {
+        println!("No report_endpoint is set, so reports stay on this computer.");
+    }
     ExitCode::SUCCESS
 }
 

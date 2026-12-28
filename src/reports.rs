@@ -31,8 +31,7 @@ pub const DEFAULT_SENTENCE_MAX_CHARS: usize = 240;
 pub const DEFAULT_DECISION_SUMMARY_ITEMS: usize = 5;
 pub const DEFAULT_DECISION_SUMMARY_CHARS: usize = 320;
 
-pub const DEFAULT_REPORT_ENDPOINT: &str = "https://reports.retype.uriv.me/v1/report";
-pub const DEFAULT_DOWNLOAD_URL: &str = "https://retype.uriv.me";
+pub use crate::update_check::DEFAULT_DOWNLOAD_URL;
 pub const REPORT_TIMEOUT_S: f64 = 5.0;
 pub const REPORT_ENV_VAR: &str = "RETYPE_REPORT_URL";
 pub const MAX_WIRE_SENTENCE_CHARS: usize = 500;
@@ -1494,6 +1493,8 @@ pub fn normalized_os_name(platform_str: Option<&str>) -> String {
     }
 }
 
+/// The server set by the user, or an empty string. This fork has no report server of its own, so
+/// without one a report stays on this computer.
 pub fn resolve_report_endpoint(config_endpoint: &str) -> String {
     if let Ok(env_url) = env::var(REPORT_ENV_VAR) {
         let t = env_url.trim();
@@ -1501,11 +1502,7 @@ pub fn resolve_report_endpoint(config_endpoint: &str) -> String {
             return t.to_string();
         }
     }
-    let cfg = config_endpoint.trim();
-    if !cfg.is_empty() {
-        return cfg.to_string();
-    }
-    DEFAULT_REPORT_ENDPOINT.to_string()
+    config_endpoint.trim().to_string()
 }
 
 fn is_valid_http_endpoint(url: &str) -> bool {
@@ -1644,6 +1641,15 @@ pub fn prepare_report_upload(
     }
 
     let endpoint = resolve_report_endpoint(config_endpoint);
+    if endpoint.is_empty() {
+        return ReportPreparation {
+            should_upload: false,
+            status: "no_endpoint".into(),
+            endpoint,
+            payload: None,
+            pii_reasons: Vec::new(),
+        };
+    }
     if !is_valid_http_endpoint(&endpoint) {
         return ReportPreparation {
             should_upload: false,
@@ -2104,6 +2110,23 @@ mod tests {
         assert!(!prep.should_upload);
         assert_eq!(prep.status, "blocked_pii");
         assert!(prep.pii_reasons.contains(&"email".to_string()));
+    }
+
+    #[test]
+    fn test_reports_stay_local_without_a_configured_server() {
+        let mut rec = FlightRecorder::default();
+        rec.record_decision(
+            "keep", "us", "us", "hello", "hello", "ok", 0, None, None, None, None, Some(10.0),
+        );
+        let snap = rec.build_snapshot("hotkey", "", Some("us"), json!({}), None, 4, Some(11.0));
+        let prep = prepare_report_upload(&snap, true, "", None, None);
+        assert!(!prep.should_upload);
+        assert_eq!(prep.status, "no_endpoint");
+        assert!(prep.payload.is_none());
+
+        let prep = prepare_report_upload(&snap, true, "https://reports.example.com/v1", None, None);
+        assert!(prep.should_upload);
+        assert_eq!(prep.endpoint, "https://reports.example.com/v1");
     }
 
     #[test]
